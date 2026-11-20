@@ -20,6 +20,8 @@ jobs:
       - run: npm test
       - run: npm audit --omit=dev --audit-level=high
       - run: npm run test:smoke -- --local
+      - run: npm run test:load
+      - run: bash -n scripts/release.sh
   browser:
     runs-on: ubuntu-latest
     steps:

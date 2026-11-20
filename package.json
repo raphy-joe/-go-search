@@ -12,8 +12,11 @@
     "test": "node --test \"test/*.test.js\"",
     "test:browser": "node --test test/browser-flows.cjs",
     "test:smoke": "node scripts/smoke.js",
+    "test:load": "node scripts/load-smoke.js",
     "ops:check": "node scripts/ops-check.js",
     "ops:upstream": "node scripts/upstream-probe.js",
+    "ops:monitor": "node scripts/monitor.js",
+    "ops:maintenance": "node scripts/maintenance.js",
     "backup": "node scripts/backup.js",
     "backtest": "node scripts/backtest.js"
   },

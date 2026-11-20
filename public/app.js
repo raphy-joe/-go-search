@@ -52,6 +52,10 @@ function getRecentTwoYearRange() {
 function openHeadToHeadPage(playerA = '', playerB = '', context = {}) {
   const province = context.province || queryContext?.province || '__ALL__';
   const params = new URLSearchParams({ playerA, playerB, province });
+  if(queryContext?.dateFrom) {
+    params.set('dateFrom',queryContext.dateFrom);params.set('dateTo',queryContext.dateTo);
+    params.set('range',queryContext.dateFrom==='0001-01-01'?'all':'custom');
+  }
   if (context.identityA) params.set('identity_a', context.identityA);
   if (context.identityB) params.set('identity_b', context.identityB);
   window.open(`/head-to-head.html?${params}`, '_blank', 'noopener');
@@ -60,6 +64,12 @@ function openHeadToHeadPage(playerA = '', playerB = '', context = {}) {
 
 // ── Form submit ───────────────────────────────────────────────────────────────
 form.addEventListener('submit', e => { e.preventDefault(); startSearch(); });
+document.getElementById('fullPromotionHistory')?.addEventListener('click',()=>{
+  if(!queryContext)return;
+  nameInput.value=queryContext.name;provinceSelect.value=queryContext.province;
+  window.QueryRange?.set('all');
+  startSearch();
+});
 stopBtn.addEventListener('click', () => {
   if (strengthRefreshTimer) { clearTimeout(strengthRefreshTimer); strengthRefreshTimer = null; }
   if (evtSource) { evtSource.close(); evtSource = null; }
@@ -92,6 +102,8 @@ function startSearch({ restore = false } = {}) {
 
   if (!name)     { nameInput.focus();     return; }
   if (!province) { provinceSelect.focus(); return; }
+  const range=window.QueryRange ? window.QueryRange.read() : getRecentTwoYearRange();
+  if(!range)return;
   if (!restore) { resultFilters={year:'',keyword:'',group:''}; linkedIdentity=''; window.PageView?.resetScroll(); }
   window.PageView?.update({name,province,year:resultFilters.year,keyword:resultFilters.keyword,group:resultFilters.group,identity:linkedIdentity});
   document.getElementById('resultFilters').hidden=true;
@@ -112,7 +124,7 @@ function startSearch({ restore = false } = {}) {
     strengthRefreshTimer = null;
   }
 
-  const { dateFrom, dateTo, label: dateLabel } = getRecentTwoYearRange();
+  const { dateFrom, dateTo, label: dateLabel } = range;
   queryContext = Object.freeze({ name, province, dateFrom, dateTo, identity: '', seq });
 
   // Reset UI
@@ -569,7 +581,7 @@ function placePromotionCard(card) {
 
 
 async function fetchBackendStrength(playerName) {
-  const { dateTo } = getRecentTwoYearRange();
+  const dateTo=queryContext?.dateTo || getRecentTwoYearRange().dateTo;
   const params = new URLSearchParams({
     name: playerName,
     province: queryContext?.province || '__ALL__',
@@ -628,7 +640,7 @@ function renderBackendStrengthCard(result) {
       <div class="strength-meta">
         L值 <b>${Number(result.L || 0).toFixed(2)}</b>
         &nbsp;·&nbsp; 范围 <b>${esc(range.lowLabel || '')} - ${esc(range.highLabel || '')}</b>
-        &nbsp;·&nbsp; 置信度 <span style="color:${confColor};font-weight:700">${esc(result.confidence || '低')}</span>
+        &nbsp;·&nbsp; 样本充分度 <span style="color:${confColor};font-weight:700">${esc(result.confidence || '低')}</span>
         &nbsp;·&nbsp; 依据 ${stats.events || 0} 场赛事 / ${stats.rounds || 0} 轮
       </div>
     </div>

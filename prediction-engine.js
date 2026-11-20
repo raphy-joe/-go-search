@@ -4,6 +4,8 @@ const { isPlayedMatch, resolveMatchResult } = require('./match-results');
 const seedrandom = require('seedrandom');
 const versions = require('./model-versions');
 const { rankingRule, snapshotFingerprint } = require('./prediction-rules');
+const { gameWinProbability, samplingInterval } = require('./prediction-model');
+const {createHash}=require('node:crypto');
 
 const LIVE_BYE_OPPONENT_ID = '__live_bye__';
 const isForfeitResult = result => ['4', '6'].includes(String(result));
@@ -48,6 +50,9 @@ function validatePredictionSnapshot(snapshot) {
   const fail = () => { throw Object.assign(new Error('历史轮次或对局数据不完整，暂不能计算概率，请刷新后重试'),
     { code: 'INCOMPLETE_PREDICTION_DATA', status: 422 }); };
   if (!players.length || players.length > 1500) fail();
+  if(snapshot.matchData?.scoreConflict || findScoreConflicts(players,rows).length) {
+    throw Object.assign(new Error('积分摘要与对局赛果不一致，暂不能计算概率，请重新核验'),{code:'INCOMPLETE_PREDICTION_DATA',status:422});
+  }
   if (snapshot.matchData?.resultsFinal && (snapshot.matchData.completedRounds !== snapshot.matchData.totalRounds
     || !rows.length || !rows.every(isResolvedLiveMatch))) fail();
   const ids = new Set(players.map(p => String(p.id)));
@@ -132,10 +137,7 @@ function reconcileLivePlayers(players, matches) {
   const reconciledPlayers = players.map(player => {
     const stats = matchStats.get(String(player.id));
     const cloudGames = (parseInt(player.win) || 0) + (parseInt(player.lose) || 0) + (parseInt(player.draw) || 0);
-    const ordinaryCloudScore = Number(player.score || 0) === Number(player.win || 0) * 2 + Number(player.draw || 0);
-    const correctedResults = stats && stats.games > 0 && stats.games === cloudGames && ordinaryCloudScore
-      && (stats.win !== Number(player.win || 0) || stats.lose !== Number(player.lose || 0) || stats.draw !== Number(player.draw || 0));
-    const useRoundResults = Boolean(stats && (stats.games > cloudGames || correctedResults));
+    const useRoundResults = Boolean(stats && stats.games > cloudGames);
     if (!useRoundResults) return { ...player, score_reconciled: false };
 
     updatedCount += 1;
@@ -155,6 +157,17 @@ function reconcileLivePlayers(players, matches) {
     updatedCount,
     updatedThroughRound,
   };
+}
+
+function findScoreConflicts(players,matches) {
+  const calculated=reconcileLivePlayers(players.map(p=>({...p,score:0,win:0,lose:0,draw:0})),matches).players;
+  const stats=new Map(calculated.map(p=>[String(p.id),p]));
+  return players.filter(p=>{
+    const actual=stats.get(String(p.id));
+    const count=p=>Number(p.win || 0)+Number(p.lose || 0)+Number(p.draw || 0);
+    return actual && count(p)>0 && count(actual)===count(p)
+      && ['win','lose','draw'].some(key=>Number(p[key] || 0)!==Number(actual[key] || 0));
+  }).map(p=>String(p.id));
 }
 
 function applyLiveMatchResult(stats, ownResult, opponentResult, ownScore, opponentScore, bout) {
@@ -201,12 +214,20 @@ function predictPlayerRank({
   rankingRuleId = '',
   seed = '',
   includeDistribution = false,
+  winModel = 'equal-strength',
+  pairingSystem = 'swiss',
+  priors = {},
+  nextBout = 0,
+  nextOpponentId = '',
 }) {
   const { lastPlayed } = validatePredictionSnapshot(snapshot);
   const rule = rankingRule(rankingRuleId);
   const fingerprint = snapshotFingerprint(snapshot);
-  const usedSeed = seed || `${versions.prediction}:${fingerprint}:${rule.id}:${requestedTotalRounds}:${nextResult}`;
+  const seedInputs=[fingerprint,rule.id,requestedTotalRounds,nextResult,winModel,pairingSystem,
+    Object.keys(priors).sort().map(id=>[id,priors[id].rating])];
+  const usedSeed = seed || `${versions.prediction}:${createHash('sha256').update(JSON.stringify(seedInputs)).digest('hex').slice(0,32)}`;
   const random = seedrandom(usedSeed);
+  const winProbability = (a,b) => gameWinProbability(a,b,priors,winModel);
   const rawPlayers = [...snapshot.players].sort((a,b) => String(a.id).localeCompare(String(b.id), 'en'));
   const matchData = {...snapshot.matchData, rows:[...snapshot.matchData.rows].sort((a,b) =>
     a.bout-b.bout || String(a.p1_id).localeCompare(String(b.p1_id), 'en') || String(a.p2_id).localeCompare(String(b.p2_id), 'en'))};
@@ -241,7 +262,9 @@ function predictPlayerRank({
     totalRounds,
   });
   const normalizedNextResult = ['win', 'loss'].includes(nextResult) ? nextResult : '';
-  const appliedNextResult = nextOpponent && !nextOpponent.is_bye ? normalizedNextResult : '';
+  const scenarioMatches = (!nextBout || nextBout === nextOpponent?.bout)
+    && (!nextOpponentId || String(nextOpponentId) === String(nextOpponent?.id));
+  const appliedNextResult = nextOpponent && !nextOpponent.is_bye && scenarioMatches ? normalizedNextResult : '';
   const playerId = String(participantId);
   const counts = new Map();
   const intervals = new Map();
@@ -265,14 +288,15 @@ function predictPlayerRank({
           if (isSelectedNextMatch) {
             simulateKnownPairingWithPlayerResult(row, playerId, appliedNextResult, scoreMap, opponentSets);
           } else {
-            simulateKnownPairing(row, scoreMap, opponentSets, random);
+            simulateKnownPairing(row, scoreMap, opponentSets, random, winProbability);
           }
         }
         continue;
       }
       if (rows.length || bout <= lastPlayed) continue;
+      if (pairingSystem !== 'swiss') throw Object.assign(new Error('所选赛制尚未公布完整对阵，不能用积分编排代替，请等待官方对阵'),{code:'INCOMPLETE_PREDICTION_DATA',status:422});
       const pairings = buildSwissPairings(pairingPlayers, scoreMap, opponentSets);
-      for (const pairing of pairings) simulateGeneratedPairing(pairing, scoreMap, opponentSets, random);
+      for (const pairing of pairings) simulateGeneratedPairing(pairing, scoreMap, opponentSets, random, winProbability);
     }
 
     const ranked = rankPlayersFromScores(players, scoreMap, opponentSets, totalRounds, rule.id);
@@ -293,6 +317,7 @@ function predictPlayerRank({
       rank,
       count,
       probability: count / iterations,
+      sampling_interval: matchData.resultsFinal ? {low:1,high:1} : samplingInterval(count,iterations),
     }))
     .sort((a, b) => b.probability - a.probability || a.rank - b.rank)
     .slice(0, includeDistribution ? Infinity : 5);
@@ -300,7 +325,9 @@ function predictPlayerRank({
   const topN = players.map((_, index) => {
     const n = index + 1;
     lower += guaranteed[n]; upper += possible[n];
-    return { n, probability_min: lower / iterations, probability_max: upper / iterations };
+    return { n, probability_min: lower / iterations, probability_max: upper / iterations,
+      sampling_min:matchData.resultsFinal ? lower/iterations : samplingInterval(lower,iterations).low,
+      sampling_max:matchData.resultsFinal ? upper/iterations : samplingInterval(upper,iterations).high };
   });
 
   return {
@@ -320,6 +347,7 @@ function predictPlayerRank({
     freshness: snapshot.freshness || null,
     next_opponent: nextOpponent,
     next_result: appliedNextResult,
+    scenario_reset: Boolean(normalizedNextResult && !appliedNextResult),
     simulations: iterations,
     results_final: Boolean(matchData.resultsFinal),
     published_result: snapshot.publishedResult || null,
@@ -332,9 +360,15 @@ function predictPlayerRank({
       version: versions.prediction,
       seed: usedSeed,
       snapshot_fingerprint: fingerprint,
-      pairing: 'real-pairings-then-swiss-active-roster',
+      pairing: pairingSystem === 'swiss' ? 'real-pairings-then-swiss-active-roster' : 'published-pairings-only',
+      pairing_system:pairingSystem,
+      win_model:winModel,
+      calibrated:false,
+      experimental:winModel === 'indexed-performance',
+      prior_players:players.filter(p=>priors[String(p.id)]).length,
+      sampling_interval:'Wilson-95%; Monte Carlo error only, not model accuracy',
       pairing_players: pairingPlayers.length,
-      win_probability: matchData.resultsFinal ? 'not-applicable-final-results' : appliedNextResult ? `next-match-fixed-${appliedNextResult}` : 'equal-strength-50-50',
+      win_probability: matchData.resultsFinal ? 'not-applicable-final-results' : appliedNextResult ? `next-match-fixed-${appliedNextResult}` : winModel === 'indexed-performance' ? 'historical-priors-unknown-fallback-50-50' : 'equal-strength-50-50',
       ranking_rule: matchData.resultsFinal ? 'published-results' : rule.id,
     },
     player: {
@@ -422,6 +456,7 @@ function groupMatchesByBout(rows) {
 
 function buildInitialOpponentSets(players, rows) {
   const sets = new Map(players.map(p => [String(p.id), new Set()]));
+  sets.meetings = new Map(players.map(p => [String(p.id),new Map()]));
   for (const row of rows) {
     if (!isPlayedMatch(row)) continue;
     const hasP1 = sets.has(row.p1_id);
@@ -435,8 +470,7 @@ function buildInitialOpponentSets(players, rows) {
       continue;
     }
     if (!hasP1 || !hasP2) continue;
-    sets.get(row.p1_id).add(row.p2_id);
-    sets.get(row.p2_id).add(row.p1_id);
+    addOpponents(row.p1_id,row.p2_id,sets);
   }
   return sets;
 }
@@ -445,7 +479,7 @@ function matchKey(row) {
   return `${row.bout}:${row.p1_id}:${row.p2_id}`;
 }
 
-function simulateKnownPairing(row, scoreMap, opponentSets, random) {
+function simulateKnownPairing(row, scoreMap, opponentSets, random, winProbability) {
   const hasP1 = scoreMap.has(row.p1_id);
   const hasP2 = scoreMap.has(row.p2_id);
   if (hasP1 !== hasP2) {
@@ -456,21 +490,21 @@ function simulateKnownPairing(row, scoreMap, opponentSets, random) {
   }
 
   addOpponents(row.p1_id, row.p2_id, opponentSets);
-  if (random() < 0.5) {
+  if (random() < winProbability(row.p1_id,row.p2_id)) {
     addScore(row.p1_id, 2, scoreMap);
   } else {
     addScore(row.p2_id, 2, scoreMap);
   }
 }
 
-function simulateGeneratedPairing(pairing, scoreMap, opponentSets, random) {
+function simulateGeneratedPairing(pairing, scoreMap, opponentSets, random, winProbability) {
   if (pairing.bye) {
     addScore(pairing.bye, 2, scoreMap);
     opponentSets.get(String(pairing.bye))?.add(LIVE_BYE_OPPONENT_ID);
     return;
   }
   addOpponents(pairing.p1, pairing.p2, opponentSets);
-  if (random() < 0.5) {
+  if (random() < winProbability(pairing.p1,pairing.p2)) {
     addScore(pairing.p1, 2, scoreMap);
   } else {
     addScore(pairing.p2, 2, scoreMap);
@@ -485,6 +519,10 @@ function addOpponents(a, b, opponentSets) {
   if (!opponentSets.has(String(a)) || !opponentSets.has(String(b))) return;
   opponentSets.get(String(a)).add(String(b));
   opponentSets.get(String(b)).add(String(a));
+  for(const [id,opp] of [[String(a),String(b)],[String(b),String(a)]]) {
+    const meetings=opponentSets.meetings?.get(id);
+    if(meetings)meetings.set(opp,(meetings.get(opp)||0)+1);
+  }
 }
 
 function buildSwissPairings(players, scoreMap, opponentSets) {
@@ -493,7 +531,7 @@ function buildSwissPairings(players, scoreMap, opponentSets) {
       const id = String(player.id);
       const opponentScore = [...(opponentSets.get(id) || [])]
         .filter(opponentId => opponentId !== LIVE_BYE_OPPONENT_ID)
-        .reduce((sum, opponentId) => sum + (scoreMap.get(String(opponentId)) || 0), 0);
+        .reduce((sum, opponentId) => sum + (scoreMap.get(String(opponentId)) || 0)*(opponentSets.meetings?.get(id)?.get(opponentId)||1), 0);
       return {
         id,
         score: scoreMap.get(id) || 0,
@@ -547,7 +585,7 @@ function rankPlayersFromScores(players, scoreMap, opponentSets, roundsForFormula
   const rows = players.map(p => {
     const id = String(p.id);
     const score = scoreMap.get(id) || 0;
-    const opponentScore = [...(opponentSets.get(id) || [])].reduce((sum, oppId) => sum + (scoreMap.get(String(oppId)) || 0), 0);
+    const opponentScore = [...(opponentSets.get(id) || [])].reduce((sum, oppId) => sum + (scoreMap.get(String(oppId)) || 0)*(opponentSets.meetings?.get(id)?.get(oppId)||1), 0);
     const totalScore = score + (opponentScore * 2 / maxScore - roundsForFormula);
     return {
       id,
@@ -597,4 +635,4 @@ function roundNumber(value, digits = 2) {
 }
 
 
-module.exports = { predictPlayerRank, validatePredictionSnapshot, reconcileLivePlayers, computeCurrentRanking, isResolvedLiveMatch, LIVE_BYE_OPPONENT_ID };
+module.exports = { predictPlayerRank, validatePredictionSnapshot, reconcileLivePlayers, findScoreConflicts, computeCurrentRanking, isResolvedLiveMatch, LIVE_BYE_OPPONENT_ID };

@@ -1,5 +1,5 @@
 {
-  "version": "2026-09-28.1",
+  "version": "2026-11-20.1",
   "provinces": {
     "四川省": {
       "rule_id": "sichuan-association-legacy-v1",
@@ -9,6 +9,13 @@
       "effective_to": null,
       "reviewed_at": "2026-09-28",
       "verification": "legacy-source-unavailable",
+      "level_ladder": [25, 20, 15, 10, 5, 2, 1],
+      "ladder_provenance": {
+        "source_type": "project-owner-confirmation",
+        "verification": "owner-confirmed-official-reverification-pending",
+        "reviewed_at": "2026-11-20",
+        "note": "使用项目所有者明确提供的四川七级设置；协会原页面本次仍无法访问，未冒充重新核验的官方规则"
+      },
       "note": "沿用既有规则；本次来源无法访问，生效日期待核实，不冒充新核实规定"
     },
     "河北省": {
@@ -21,6 +28,15 @@
       "verification": "source-text-verified-current-applicability-not-established",
       "min_participants": 20,
       "nine_rounds_above": 32,
+      "level_ladder": [7, 6, 5, 4, 3, 2, 1],
+      "ladder_provenance": {
+        "source_type": "provincial-government-publication",
+        "source_url": "https://sport.hebei.gov.cn/m/view.php?aid=8392",
+        "effective_from": "2017-10-01",
+        "reviewed_at": "2026-11-20",
+        "verification": "source-text-verified-current-applicability-not-established",
+        "note": "仅采用第17条明确列出的7级至1级；7级以下未列明阶梯，不推测补齐"
+      },
       "note": "已核对原文件第17、37条；最新有效性及具体赛事授权仍须核实"
     }
   },

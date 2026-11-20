@@ -4,7 +4,7 @@ const {
   queryParticipants,
   queryParticipantsForGroups,
 } = require('./db');
-const { matchScoreForSide } = require('./match-results');
+const { matchScoreForSide, isCompetitiveMatch } = require('./match-results');
 const { parseGroupL, rowBase } = require('./strength-baseline');
 
 const STRENGTH_WINDOW_DAYS = envPositiveInt('STRENGTH_WINDOW_DAYS', 180);
@@ -134,7 +134,9 @@ async function fetchGroupMatchesForStrength(groupInfos, getOrFetchGroupMatches) 
       const group = queue.shift();
       try {
         const rows = await getOrFetchGroupMatches(group.groupId, group.rounds);
-        matchMap.set(group.groupId, normalizeMatchRows(rows));
+        const normalized=normalizeMatchRows(rows);
+        normalized.cacheInfo=rows.cacheInfo;
+        matchMap.set(group.groupId, normalized);
       } catch (_) {
         matchMap.set(group.groupId, []);
       }
@@ -171,6 +173,7 @@ function buildRatingGraph({ groupRows, matchMap, dateTo }) {
   const games = [];
   for (const [groupId, rows] of matchMap.entries()) {
     for (const m of rows) {
+      if (!isCompetitiveMatch(m)) continue;
       const p1Score = matchScoreForSide(m, 'p1');
       const p2Score = matchScoreForSide(m, 'p2');
       if (p1Score === null || p2Score === null) continue;
@@ -249,8 +252,9 @@ function aggregateTarget({ name, targetRows, graph, matchMap, dateFrom, dateTo, 
     const ew = eventLevelWeight(row.title, row.cname);
     const rounds = recordRounds(row);
     const groupMatches = matchMap.get(String(row.group_id)) || [];
-    const ownMatches = groupMatches.filter(m => m.p1_id === String(row.participant_id) || m.p2_id === String(row.participant_id));
-    const dataQuality = ownMatches.length ? 1.15 : 0.75;
+    const ownMatches = groupMatches.filter(m => isCompetitiveMatch(m) && (m.p1_id === String(row.participant_id) || m.p2_id === String(row.participant_id)));
+    const stale=Boolean(groupMatches.cacheInfo?.stale);
+    const dataQuality = ownMatches.length && !stale ? 1.15 : 0.75;
     const weight = Math.max(1, rounds) * tw * ew * dataQuality;
     const rating = baseInfo.isAgeGroup
       ? Math.min(p ? p.rating : baseInfo.base, AGE_GROUP_RATING_CAP)
@@ -281,6 +285,7 @@ function aggregateTarget({ name, targetRows, graph, matchMap, dateFrom, dateTo, 
       base: baseInfo.base,
       rating,
       matchGames: ownMatches.length,
+      stale,
       weight,
       isAgeGroup: baseInfo.isAgeGroup,
       isOpen: baseInfo.isOpen,
@@ -325,14 +330,18 @@ function aggregateTarget({ name, targetRows, graph, matchMap, dateFrom, dateTo, 
     L = 30.02;
   }
   const eventCount = used.length;
-  const confidence = matchGames >= 14 && eventCount >= 2 ? '高'
-    : matchGames >= 5 || totalRounds >= 8 ? '中'
+  const coverage=totalRounds ? Math.min(1,matchGames/totalRounds) : 0;
+  const staleEvents=used.filter(e=>e.stale).length;
+  const confidence = matchGames >= 14 && eventCount >= 2 && coverage>=0.8 && opponentNames.size>=8 && !staleEvents ? '高'
+    : matchGames >= 5 && coverage>=0.5 ? '中'
     : '低';
   const uncertainty = confidence === '高' ? 0.45 : confidence === '中' ? 0.75 : 1.15;
   const warnings = [];
   const cleanOrgs = [...orgs].filter(Boolean);
   const cleanProvinces = [...provinces].filter(Boolean);
   if (!matchGames) warnings.push('未取得对局明细，主要依据组别与胜负估算');
+  if (staleEvents) warnings.push(`${staleEvents} 场比赛使用保留缓存，样本充分度已降级`);
+  if (targetRows.some(row=>!rowBase(row))) warnings.push('未将无法确定段位基准的混合组计入棋力');
   if (cleanOrgs.length >= 4 && !province) warnings.push('同名棋手可能来自多个机构，建议结合省份或机构判断');
 
   used.sort((a, b) => (b.date || '').localeCompare(a.date || '') || b.weight - a.weight);
@@ -345,7 +354,9 @@ function aggregateTarget({ name, targetRows, graph, matchMap, dateFrom, dateTo, 
     L,
     label: lToLabel(L),
     confidence,
+    confidence_kind:'sample-coverage',
     range: {
+      method:'heuristic-sensitivity-not-statistical-confidence',
       low: clamp(L - uncertainty, 0.5, 33.99),
       high: clamp(L + uncertainty, 0.5, 33.99),
       lowLabel: lToLabel(L - uncertainty),
@@ -355,6 +366,8 @@ function aggregateTarget({ name, targetRows, graph, matchMap, dateFrom, dateTo, 
       events: eventCount,
       rounds: totalRounds,
       matchGames,
+      coverage,
+      staleEvents,
       opponents: opponentNames.size,
       groups: groups.size,
       orgs: cleanOrgs,

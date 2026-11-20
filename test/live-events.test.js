@@ -212,3 +212,9 @@ test('partial-result warnings are escaped and remain alongside event choices', (
   assert.ok(content.includes('data-event-id="70596"'));
   assert.equal(f.element('liveEventCount').textContent, '1');
 });
+
+test('empty partial directory results retain the incomplete-coverage warning',()=>{
+  const f=loadPage();f.sandbox.renderLiveEvents([],'仅核验12页 <warning>');
+  assert.match(f.element('liveEventsList').innerHTML,/不能确认/);
+  assert.match(f.element('liveEventsList').innerHTML,/仅核验12页 &lt;warning&gt;/);
+});

@@ -12,11 +12,13 @@ const crypto  = require('crypto');
 
 const {
   initPromise,
+  closeDatabase,
   updateGroupResultQuality,
   queryExcludedResultGroups,
   queryUnindexedEvents,
   getIndexCoverage,
   queryParticipants,
+  queryParticipantsForGroups,
   queryHeadToHeadCandidates,
   getGroupMatchCache,
   replaceGroupMatchCache,
@@ -27,6 +29,8 @@ const {
   queryLiveEventCandidates,
   getPublishedGroupResult,
   getGroupResultContext,
+  getGroupRoster,
+  queryPredictionHistory,
   savePublishedGroupResult,
   getStats,
 } = require('./db');
@@ -43,19 +47,24 @@ const {
 const liveEventSettings = require('./live-event-settings.json');
 const { isGoEvent, isGoGroup } = require('./sport-filter');
 const { fetchEventGroups } = require('./yunbisai-groups');
-const { validatePredictionSnapshot, reconcileLivePlayers, computeCurrentRanking, isResolvedLiveMatch, LIVE_BYE_OPPONENT_ID } = require('./prediction-engine');
+const { validatePredictionSnapshot, reconcileLivePlayers, findScoreConflicts, computeCurrentRanking, isResolvedLiveMatch, LIVE_BYE_OPPONENT_ID } = require('./prediction-engine');
 const { runPrediction } = require('./prediction-runner');
 const { securityHeaders, validateQuery, createRequestBudget, requestContext, sendApiError } = require('./api-security');
 const { partitionPlayerRows, selectIdentity, identityChoices, recordKey } = require('./player-identity');
 const modelVersions = require('./model-versions');
 const { rankingRule } = require('./prediction-rules');
 const upstreamResponse = require('./yunbisai-response');
+const { validateMatchHistory } = require('./match-integrity');
+const { createSharedTasks } = require('./shared-work');
+const { buildHistoricalPriors } = require('./prediction-model');
 const { createPublishedResultsClient, validateRoster, mergePublishedMatches } = require('./yunbisai-results');
 const { createTelemetry, healthAlerts } = require('./operations');
+const {readTasks}=require('./task-journal');
 const telemetry = createTelemetry();
 const publishedResults = createPublishedResultsClient({ getCached: getPublishedGroupResult, saveCached: savePublishedGroupResult });
 
 const app  = express();
+let shuttingDown=false;
 const PORT = process.env.PORT || 3000;
 
 const SEARCH_API      = 'https://api.yunbisai.com/request/event/SearchInfo';
@@ -74,7 +83,9 @@ const ROUND_FETCH_CONCURRENCY = Math.min(Math.max(parseInt(process.env.ROUND_FET
 const API_RATE_LIMIT_WINDOW_MS = parseInt(process.env.API_RATE_LIMIT_WINDOW_MS || '60000', 10);
 const API_RATE_LIMIT_MAX = parseInt(process.env.API_RATE_LIMIT_MAX || '60', 10);
 
-const groupMatchFetches = new Map();
+const groupMatchFetches = createSharedTasks({context:requestContext,maxPending:64});
+const liveSnapshotFetches = createSharedTasks({context:requestContext});
+const predictionFetches = createSharedTasks({context:requestContext,maxPending:64});
 const liveGroupSnapshots = new Map();
 const livePredictionResults = new Map();
 const liveRoundCache = createLiveRoundCache({ validateRefresh(data, previous, { groupId, bout, completed }) {
@@ -362,7 +373,7 @@ function hitToIdentityRow(hit) {
 }
 
 app.get('/healthz', async (_req,res)=>{
-  try { await initPromise; await readSystemStatus(); res.setHeader('Cache-Control','no-store'); res.json({status:'ok',uptime_seconds:Math.floor(process.uptime()),models:modelVersions}); }
+  try { await initPromise; await readSystemStatus(); res.setHeader('Cache-Control','no-store'); res.json({status:'ok',release:process.env.APP_RELEASE || null,uptime_seconds:Math.floor(process.uptime()),models:modelVersions}); }
   catch (_) { res.status(503).json({status:'unavailable'}); }
 });
 
@@ -372,11 +383,15 @@ app.get('/api/ops/status', requireAdmin, async (_req,res)=>{
     const cache=await getOperationalCacheHealth();
     const requests=telemetry.snapshot();
     const alerts=healthAlerts({coverage,cache,requests});
+    const tasks=await readTasks();
+    const latestTasks=new Map();
+    for(const task of tasks)if(!latestTasks.has(task.type))latestTasks.set(task.type,task);
+    if([...latestTasks.values()].some(task=>['interrupted','unreadable'].includes(task.status)))alerts.push({code:'TASK_INTERRUPTED',severity:'warning'});
     res.setHeader('Cache-Control','no-store');
     const upstream = upstreamHealth();
     if (upstream.some(source => source.retry_at > Date.now())) alerts.push({code:'UPSTREAM_COOLDOWN',severity:'warning'});
     const index_retries = await getIndexRetryHealth();
-    res.json({checked_at:Date.now(),coverage,cache,requests,upstream,index_retries,alerts,models:modelVersions});
+    res.json({checked_at:Date.now(),coverage,cache,requests,upstream,index_retries,tasks,alerts,models:modelVersions});
   } catch(error) { sendApiError(res,error); }
 });
 
@@ -684,7 +699,8 @@ app.get('/api/live-prediction', async (req, res) => {
 
   try {
     const result = await getCachedLivePrediction({ groupId, participantId, simulations, requestedTotalRounds, nextResult,
-      rankingRuleId:req.query.ranking_rule || '', seed:req.query.seed || '' });
+      rankingRuleId:req.query.ranking_rule || '', seed:req.query.seed || '',winModel:req.query.win_model || 'equal-strength',
+      pairingSystem:req.query.pairing_system || 'swiss',nextBout:Number(req.query.next_bout)||0,nextOpponentId:req.query.next_opponent_id || '' });
     res.json(result);
   } catch (err) {
     console.warn(`[LivePrediction] group ${groupId} player ${participantId} failed: ${err.message}`);
@@ -840,12 +856,18 @@ async function getOrFetchGroupMatches(groupId, rounds) {
   }
   const cached = await getGroupMatchCache(groupId);
   const cachedRows = normalizeCachedRows(cached.rows);
+  const indexedRoster = typeof getGroupRoster==='function' ? await getGroupRoster(groupId) : [];
   const savedReport = typeof getPublishedGroupResult === 'function' ? await getPublishedGroupResult(groupId) : null;
   rounds = Math.max(parseInt(rounds) || 1, parseInt(cached.status?.rounds) || 0,
     savedReport?.rounds || 0,
+    ...indexedRoster.map(p=>Number(p.win || 0)+Number(p.lose || 0)+Number(p.draw || 0)),
     ...cachedRows.map(row => row.bout));
   if (rounds > 30) throw new Error('INVALID_CACHED_ROUND_COUNT');
-  if (cached.status && !cached.status.last_error && hasAllMatchRounds(cachedRows, rounds)) {
+  let cacheCovered=hasAllMatchRounds(cachedRows,rounds);
+  if(cacheCovered && indexedRoster.length) {
+    try {validateMatchHistory(cachedRows,indexedRoster,rounds);} catch (_) {cacheCovered=false;}
+  }
+  if (cached.status && !cached.status.last_error && cacheCovered) {
     const complete = isCompleteMatchCache(cachedRows, rounds);
     const ttl = complete ? MATCH_CACHE_COMPLETE_TTL_MS : MATCH_CACHE_INCOMPLETE_TTL_MS;
     if (Date.now() - Number(cached.status.updated_at || 0) <= ttl) {
@@ -857,9 +879,9 @@ async function getOrFetchGroupMatches(groupId, rounds) {
   }
 
   const key = `${String(groupId)}:${Math.max(parseInt(rounds) || 0, 1)}`;
-  if (!groupMatchFetches.has(key)) {
-    const request = (async () => {
-      const rows = mergePublishedMatches(cachedRows, await fetchGroupMatches(groupId, rounds));
+  try {
+    return await groupMatchFetches.run(key, async () => {
+      const rows = mergePublishedMatches(cachedRows, await fetchGroupMatches(groupId, rounds, indexedRoster));
       if (!hasAllMatchRounds(rows, rounds)) throw new Error('INCOMPLETE_MATCH_RESPONSE');
       const storedRounds = Math.max(rounds, ...rows.map(row => row.bout));
       const stored = await replaceGroupMatchCache({ group_id: groupId, rounds: storedRounds, rows, preserveCoverage: true });
@@ -870,6 +892,7 @@ async function getOrFetchGroupMatches(groupId, rounds) {
         effectiveRows = normalizeCachedRows(latest.rows);
         const required = Math.max(rounds, parseInt(latest.status?.rounds) || 0);
         if (!hasAllMatchRounds(effectiveRows, required)) throw new Error('INCOMPLETE_MATCH_CACHE');
+        if(indexedRoster.length) validateMatchHistory(effectiveRows,indexedRoster,required);
         cacheInfo = { stale: true, updated_at: latest.status?.updated_at || null };
         console.warn(`[Matches] retained fuller cache for group ${groupId}`);
       }
@@ -877,16 +900,11 @@ async function getOrFetchGroupMatches(groupId, rounds) {
       if (!quality.eligible) throw new Error('INSUFFICIENT_RESULTS');
       effectiveRows.cacheInfo = cacheInfo;
       return effectiveRows;
-    })();
-    groupMatchFetches.set(key, request);
-  }
-
-  const request = groupMatchFetches.get(key);
-  try {
-    return await request;
+    });
   } catch (err) {
+    if(err.name==='AbortError')throw err;
     if (err.message === 'INSUFFICIENT_RESULTS') throw err;
-    if (hasAllMatchRounds(cachedRows, rounds)) {
+    if (cacheCovered) {
       const quality = await updateGroupResultQuality(groupId, cachedRows);
       if (!quality.eligible) throw new Error('INSUFFICIENT_RESULTS');
       console.warn(`[Matches] using stale cache for group ${groupId}: ${err.message}`);
@@ -894,8 +912,6 @@ async function getOrFetchGroupMatches(groupId, rounds) {
       return cachedRows;
     }
     throw err;
-  } finally {
-    if (groupMatchFetches.get(key) === request) groupMatchFetches.delete(key);
   }
 }
 
@@ -910,13 +926,18 @@ async function getLiveGroupSnapshot(groupId, requestedTotalRounds = 0) {
   const key = `${String(groupId)}:${parseInt(requestedTotalRounds) || 0}`;
   const cached = liveGroupSnapshots.get(key);
   if (cached && cached.value && cached.expiresAt > Date.now()) return cached.value;
-  if (cached?.promise) return cached.promise;
   trimLiveCache(liveGroupSnapshots, 32);
-
+  return liveSnapshotFetches.run(key,async()=>{
   const promise = Promise.all([
     fetchGroupParticipantsLive(groupId),
     fetchGroupMatchesLive(groupId, requestedTotalRounds),
   ]).then(async ([players, matchData]) => {
+    if(findScoreConflicts(players,matchData.rows).length) {
+      liveRoundCache.invalidate(groupId);
+      [players,matchData]=await Promise.all([fetchGroupParticipantsLive(groupId),fetchGroupMatchesLive(groupId,requestedTotalRounds)]);
+      matchData.consistencyRefetched=true;
+      matchData.scoreConflict=findScoreConflicts(players,matchData.rows).length>0;
+    }
     const final = await publishedResults(groupId, { fetchText: fetchTextWithRetry, players, eventId: matchData.eventId });
     const report = final.report;
     const minimumRounds = Math.max(matchData.completedRounds || 0, matchData.knownPairingRounds || 0,
@@ -926,7 +947,7 @@ async function getLiveGroupSnapshot(groupId, requestedTotalRounds = 0) {
       const snapshot = { players: report.players, matchData: { ...matchData,
         rows: mergePublishedMatches(matchData.rows, report.rows), totalRounds: report.rounds,
         totalRoundsSource: 'published-results', completedRounds: report.rounds,
-        knownPairingRounds: report.rounds, resultsFinal: true, resultWarning: final.warning },
+        knownPairingRounds: report.rounds, resultsFinal: true, scoreConflict:false, resultWarning: final.warning },
       publishedResult: { id: report.report_id, published_at: report.published_at }, snapshotAt: Date.now() };
       validatePredictionSnapshot(snapshot);
       if (typeof savePublishedGroupResult === 'function' && !report.verified_final) {
@@ -941,7 +962,7 @@ async function getLiveGroupSnapshot(groupId, requestedTotalRounds = 0) {
       liveRoundCache.confirm(groupId, matchData.completedRounds);
     } catch (error) {
       liveRoundCache.invalidate(groupId);
-      if (cached?.value?.validated) throw error;
+      if (cached?.value?.validated && !matchData.scoreConflict) throw error;
     }
     const resultKey = crypto.createHash('sha256').update(JSON.stringify(matchData.rows.filter(isResolvedLiveMatch))).digest('hex');
     const previous = liveResultChanges.get(String(groupId));
@@ -970,7 +991,6 @@ async function getLiveGroupSnapshot(groupId, requestedTotalRounds = 0) {
     validatePredictionSnapshot(snapshot);
     return snapshot;
   });
-  liveGroupSnapshots.set(key, { promise, expiresAt: 0, value: null });
   try {
     const value = await promise;
     liveGroupSnapshots.set(key, {
@@ -980,9 +1000,9 @@ async function getLiveGroupSnapshot(groupId, requestedTotalRounds = 0) {
     });
     return value;
   } catch (err) {
-    if (liveGroupSnapshots.get(key)?.promise === promise) liveGroupSnapshots.delete(key);
     throw err;
   }
+  });
 }
 
 function normalizeCachedRows(rows) {
@@ -1002,13 +1022,21 @@ function normalizeCachedRows(rows) {
   }));
 }
 
-async function fetchGroupMatches(groupId, rounds) {
+async function fetchGroupMatches(groupId, rounds, indexedRoster = []) {
   const context = typeof getGroupResultContext === 'function' ? await getGroupResultContext(groupId) : null;
   const final = await publishedResults(groupId, { fetchText: fetchTextWithRetry, eventId: context?.event_id,
     endedAt: context?.max_time });
   if (final.report && final.report.rounds >= rounds) {
+    if(indexedRoster.length) validateMatchHistory(final.report.rows,indexedRoster,rounds);
     return final.report.rows;
   }
+  const roster=await fetchGroupParticipantsLive(groupId);
+  const ids=new Set(roster.map(p=>p.id));
+  if(indexedRoster.some(p=>!ids.has(p.id) && Number(p.win || 0)+Number(p.lose || 0)+Number(p.draw || 0)>0)) {
+    throw new Error('INCOMPLETE_PARTICIPANT_ROSTER');
+  }
+  rounds=Math.max(rounds,...roster.map(p=>Number(p.win || 0)+Number(p.lose || 0)+Number(p.draw || 0)));
+  if(rounds>30) throw new Error('INVALID_UPSTREAM_ROUNDS');
   const allRows = [];
   const bouts = Array.from({ length: rounds }, (_, index) => index + 1);
   // Avoid upstream cache-generation races within the same historical group.
@@ -1052,6 +1080,7 @@ async function fetchGroupMatches(groupId, rounds) {
     }
   });
   allRows.sort((a, b) => a.bout - b.bout);
+  validateMatchHistory(allRows,roster,rounds);
   return allRows;
 }
 
@@ -1379,39 +1408,40 @@ async function getCachedLivePrediction(options) {
     options.nextResult,
     options.rankingRuleId,
     options.seed,
+    options.winModel,options.pairingSystem,options.nextBout,options.nextOpponentId,
     modelVersions.prediction,
   ].join(':');
   const cached = livePredictionResults.get(key);
-  if (cached?.promise) return cached.promise;
   if (cached?.value && cached.expiresAt > Date.now()) {
     return cached.value;
   }
 
   trimLiveCache(livePredictionResults, 200);
 
-  const promise = predictPlayerRank(options);
-  livePredictionResults.set(key, {
-    promise,
-    value: null,
-    expiresAt: Date.now() + LIVE_SNAPSHOT_TTL_MS,
-  });
-  try {
-    const value = await promise;
+  return predictionFetches.run(key,async()=>{
+    const value = await predictPlayerRank(options);
     livePredictionResults.set(key, {
       promise: null,
       value,
       expiresAt: Date.now() + LIVE_SNAPSHOT_TTL_MS,
     });
     return value;
-  } catch (err) {
-    if (livePredictionResults.get(key)?.promise === promise) livePredictionResults.delete(key);
-    throw err;
-  }
+  });
 }
 
 async function predictPlayerRank(options) {
   const snapshot = await getLiveGroupSnapshot(options.groupId, options.requestedTotalRounds);
-  return runPrediction({ ...options, snapshot }, { signal: requestContext.getStore() });
+  let priors={};
+  if(options.winModel==='indexed-performance' && typeof queryPredictionHistory==='function') {
+    const context=await getGroupResultContext(options.groupId);
+    if(context?.min_time) {
+      const anchors=await queryParticipantsForGroups([options.groupId]);
+      const history=await queryPredictionHistory({names:snapshot.players.map(p=>p.name),eventDate:context.min_time,eventId:context.event_id});
+      const notices=await getIdentityNotices(history.map(row=>row.event_id));
+      priors=buildHistoricalPriors({players:snapshot.players,anchors,history,notices,eventDate:context.min_time,eventId:context.event_id});
+    }
+  }
+  return runPrediction({ ...options, snapshot,priors }, { signal: requestContext.getStore() });
 }
 
 function findHeadToHeadGames(rows, playerAId, playerBId, candidate) {
@@ -1461,7 +1491,7 @@ function findHeadToHeadGames(rows, playerAId, playerBId, candidate) {
 
 app.get('/api/crawl/status', async (_req, res) => {
   try {
-    const [stats] = await readSystemStatus();
+    const stats = await readSystemStatus();
     res.json({ ...getCrawlerState(), stats });
   } catch (err) { sendApiError(res, err); }
 });
@@ -1492,7 +1522,7 @@ app.post('/api/crawl/stop', requireAdmin, (_req, res) => {
 
 app.get('/api/index/status', async (_req, res) => {
   try {
-    const [stats] = await readSystemStatus();
+    const stats = await readSystemStatus();
     res.json({ ...getIndexerState(), stats });
   } catch (err) { sendApiError(res, err); }
 });
@@ -1512,6 +1542,7 @@ app.post('/api/index/stop', requireAdmin, (_req, res) => {
 
 // ── 定时任务：每天凌晨 2:30 刷新赛事列表 ─────────────────────────────────────
 if (process.env.BACKGROUND_TASKS_DISABLED !== '1') cron.schedule('30 2 * * *', () => {
+  if(shuttingDown)return;
   console.log('[Scheduler] Nightly crawl triggered.');
   runCrawl()
     .then(() => runIndex({ respectRetrySchedule: true }))
@@ -1524,8 +1555,9 @@ if (process.env.BACKGROUND_TASKS_DISABLED !== '1') cron.schedule('30 2 * * *', (
 }, { timezone: 'Asia/Shanghai' });
 
 if (process.env.BACKGROUND_TASKS_DISABLED !== '1') cron.schedule('15 * * * *', () => {
+  if(shuttingDown)return;
   if (getCrawlerState().running || getIndexerState().running) return;
-  runIndex({ retryOnly: true, limit: 30 }).catch(console.error);
+  runIndex({ respectRetrySchedule: true, limit: 30 }).catch(console.error);
 }, { timezone: 'Asia/Shanghai' });
 
 // ── 启动：DB 空则立即爬一次 ───────────────────────────────────────────────────
@@ -1547,4 +1579,14 @@ function randomStr() {
   ).join('');
 }
 
-app.listen(PORT, () => console.log(`✅  服务已启动：http://localhost:${PORT}`));
+const httpServer=app.listen(PORT, () => console.log(`✅  服务已启动：http://localhost:${PORT}`));
+if(typeof process.once==='function')for(const signal of ['SIGTERM','SIGINT'])process.once(signal,async()=>{
+  if(shuttingDown)return;shuttingDown=true;
+  stopCrawl();stopIndex();
+  const deadline=setTimeout(()=>{httpServer.closeAllConnections?.();process.exit(1);},20000);deadline.unref();
+  try {
+    await new Promise(resolve=>httpServer.close(resolve));
+    while(getCrawlerState().running || getIndexerState().running)await delay(100);
+    await closeDatabase();clearTimeout(deadline);process.exit(0);
+  }catch(error){console.error('[Shutdown]',error.message);process.exit(1);}
+});

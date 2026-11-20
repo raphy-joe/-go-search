@@ -90,6 +90,7 @@ async function runCrawl({ eventType = '2', province = '' } = {}) {
   };
   console.log(`[Crawler] Start — type=${eventType} province="${province}"`);
 
+  const journal=require('./task-journal').beginTask('crawl',()=>state);
   try {
     // 第 1 页：获取总页数
     const first = await fetchPageWithRetry(eventType, province, 1);
@@ -119,6 +120,7 @@ async function runCrawl({ eventType = '2', province = '' } = {}) {
         state.pagesLoaded++;
       }
       await delay(PAGE_DELAY_MS);
+      journal.flush();
     }
 
     const failedCount = state.failedPages.length;
@@ -158,6 +160,7 @@ async function runCrawl({ eventType = '2', province = '' } = {}) {
   } finally {
     state.running = false;
     activeControllers.clear();
+    await journal.finish();
   }
 }
 

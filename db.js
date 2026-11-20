@@ -51,8 +51,12 @@ function envNonNegativeInt(name, fallback) {
 const INDEX_REFRESH_PAST_DAYS = envNonNegativeInt('INDEX_REFRESH_PAST_DAYS', 45);
 const INDEX_REFRESH_FUTURE_DAYS = envNonNegativeInt('INDEX_REFRESH_FUTURE_DAYS', 14);
 const RECENT_EVENT_REFRESH_COND = `(
-  e.updated_at > COALESCE(ie.last_success_at, 0)
-  AND date(e.min_time) BETWEEN date('now', '-${INDEX_REFRESH_PAST_DAYS} days') AND date('now', '+${INDEX_REFRESH_FUTURE_DAYS} days')
+  date(COALESCE(NULLIF(e.max_time,''),e.min_time)) >= date('now', '-${INDEX_REFRESH_PAST_DAYS} days')
+  AND date(e.min_time) <= date('now', '+${INDEX_REFRESH_FUTURE_DAYS} days')
+  AND (e.updated_at > COALESCE(ie.last_success_at, 0)
+    OR (date(e.min_time)<=date('now')
+      AND date(COALESCE(NULLIF(e.max_time,''),e.min_time))>=date('now')
+      AND COALESCE(ie.last_success_at,0)<CAST(strftime('%s','now') AS INTEGER)*1000-3600000))
 )`;
 
 const NEEDS_INDEX_COND = `(
@@ -305,7 +309,7 @@ async function getPublishedGroupResult(groupId) {
 
 async function getGroupResultContext(groupId) {
   await initPromise;
-  return get(`SELECT e.event_id,e.max_time FROM events e JOIN event_groups g ON g.event_id=e.event_id
+  return get(`SELECT e.event_id,e.min_time,e.max_time,e.title,e.provincename,e.city_name,e.cname FROM events e JOIN event_groups g ON g.event_id=e.event_id
     WHERE g.group_id=?`, [String(groupId)]);
 }
 
@@ -451,6 +455,28 @@ async function queryParticipantsForGroups(groupIds) {
      WHERE p.group_id IN (${placeholders})`,
     ids
   );
+}
+
+async function getGroupRoster(groupId) {
+  await initPromise;
+  return all(`SELECT participant_id AS id,participant_name AS name,org,short_no,
+    win,lose,draw,CAST(score AS REAL) AS score,rank AS cloud_rank
+    FROM participant_index WHERE group_id=?`, [String(groupId)]);
+}
+
+async function queryPredictionHistory({names,eventDate,eventId}) {
+  await initPromise;
+  const ids=[...new Set(names)].filter(Boolean),result=[];
+  const end=String(eventDate || '').slice(0,10),start=new Date(Date.parse(end)-180*86400000);
+  if(!Number.isFinite(start.getTime()))return [];
+  for(let offset=0;offset<ids.length;offset+=300) {
+    const batch=ids.slice(offset,offset+300);
+    result.push(...await all(`SELECT p.*,e.title,e.min_time,e.provincename,e.city_name,e.cname
+      FROM go_participant_index p JOIN events e USING(event_id)
+      WHERE p.participant_name IN (${batch.map(()=>'?').join(',')}) AND p.event_id<>?
+        AND e.min_time>=? AND e.min_time<? ORDER BY e.min_time`,[...batch,String(eventId),start.toISOString().slice(0,10),end]));
+  }
+  return result;
 }
 
 async function queryHeadToHeadCandidates({ playerA, playerB, province = '', dateFrom, dateTo, limit = 250 }) {
@@ -866,9 +892,9 @@ async function publishEventIndex({ event_id, groups, groupResults, indexed_at = 
 
 async function updateGroupResultQuality(groupId, rows) {
   await initPromise;
-  const event = await get(`SELECT e.min_time FROM events e JOIN event_groups g ON g.event_id=e.event_id WHERE g.group_id=?`, [String(groupId)]);
+  const event = await get(`SELECT e.min_time,e.max_time FROM events e JOIN event_groups g ON g.event_id=e.event_id WHERE g.group_id=?`, [String(groupId)]);
   // Historical result quality must not hide ongoing or recently finishing events.
-  const date = event?.min_time?.slice(0, 10);
+  const date = (event?.max_time || event?.min_time)?.slice(0, 10);
   if (!date || date >= new Date(Date.now() - 2 * 86400000).toISOString().slice(0, 10)) return { eligible: true };
   const quality = assessYunMatches(rows);
   await withWriteLock(async () => {
@@ -919,6 +945,7 @@ async function getStats() {
 }
 
 module.exports = {
+  closeDatabase:async()=>{await initPromise;await writeLock;await new Promise((resolve,reject)=>db.close(error=>error?reject(error):resolve()));},
   initPromise,
   updateGroupResultQuality,
   queryExcludedResultGroups,
@@ -934,6 +961,8 @@ module.exports = {
   getIndexCoverage,
   queryParticipants,
   queryParticipantsForGroups,
+  getGroupRoster,
+  queryPredictionHistory,
   queryEventGroups,
   queryPromotionCandidates,
   queryHeadToHeadCandidates,

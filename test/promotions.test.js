@@ -2,7 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { normalizePromotionSequence, promotionQuota } = require('../promotions');
+const { normalizePromotionSequence, promotionQuota, targetLabelBySteps, provincialLevelLadder } = require('./helpers/promotion-module');
 
 test('promotion paths are unique and strictly increasing across kyu and dan ranks', () => {
   const path = normalizePromotionSequence([
@@ -16,7 +16,16 @@ test('promotion paths are unique and strictly increasing across kyu and dan rank
     { date: '2024-08-01', event_id: '8', promotedTo: '2段' },
   ]);
 
-  assert.deepEqual(path.map(item => item.promotedTo), ['10级', '5级', '2级', '1段', '2段']);
+  assert.deepEqual(Array.from(path,item => item.promotedTo), ['10级', '5级', '2级', '1段', '2段']);
+});
+
+test('sparse event groups never substitute for a provincial level ladder',()=>{
+  const context={province:'四川省',date:'2026-11-20',eventGroups:[{group_name:'10级组'},{group_name:'1级组'}]};
+  assert.equal(targetLabelBySteps({kind:'level',current:10},1,context),'5级');
+  assert.equal(targetLabelBySteps({kind:'level',current:10},2,context),'2级');
+  assert.equal(targetLabelBySteps({kind:'level',current:10},1,{...context,province:'未知省'}),null);
+  assert.equal(provincialLevelLadder({province:'河北省',date:'2016-01-01'}),null);
+  assert.equal(targetLabelBySteps({kind:'level',current:7},1,{province:'河北省',date:'2026-11-20'}),'6级');
 });
 
 test('promotion quota rounds a fractional Sichuan quota upward', () => {

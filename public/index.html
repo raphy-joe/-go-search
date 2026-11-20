@@ -89,6 +89,7 @@
             <button type="button" id="stopBtn" class="btn-stop" style="display:none">停止</button>
           </div>
         </div>
+        <div class="query-range"><label for="queryRange">时间范围</label><select id="queryRange" data-query-range><option value="recent">近两年</option><option value="all">全部历史</option><option value="custom">自定义日期</option></select><input type="date" data-date-from aria-label="开始日期" hidden><input type="date" data-date-to aria-label="结束日期" hidden></div>
       </form>
 
       <section id="progressSection" style="display:none" class="progress-section" aria-live="polite">
@@ -116,12 +117,14 @@
         </div>
         <div data-link-status class="action-status" role="status"></div>
         <div id="resultsList"></div>
+        <button id="fullPromotionHistory" type="button" class="text-action">查看完整升段历史</button>
       </section>
     </main>
   </div>
 
   <script src="request.js"></script>
   <script src="common.js"></script>
+  <script src="query-range.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

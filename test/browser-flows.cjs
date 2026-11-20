@@ -77,6 +77,97 @@ test('unpublished live data shows its source status without a generic loading fa
   assert.equal(calls.some(url=>url.pathname==='/api/live-prediction'),false);
 });
 
+test('custom dates persist and full promotion history starts a fresh identity-scoped all-history search',async t=>{
+  const {page,calls}=await fixture(t,(route,url)=>{
+    if(url.pathname==='/api/search')return route.fulfill({contentType:'text/event-stream',body:sse([
+      hit('1','甲','四川省'),{type:'identities',profiles:[profile('1','四川省')],memberships:[{key:'1:1:11',identity_id:'1:1:11'}]},
+      {type:'done',searched:1,queued:1}])});
+    if(url.pathname==='/api/promotions')return json(route,{items:[]});
+    if(url.pathname==='/api/strength')return json(route,{available:false});
+    throw new Error(`Unexpected API: ${url}`);
+  });
+  await page.goto(`${origin}/index.html`);
+  await page.locator('[data-query-range]').selectOption('custom');
+  await page.locator('[data-date-from]').fill('2023-01-01');await page.locator('[data-date-to]').fill('2026-01-01');
+  await search(page,'甲');
+  assert.equal(calls.find(u=>u.pathname==='/api/search').searchParams.get('dateFrom'),'2023-01-01');
+  assert.equal(new URL(page.url()).searchParams.get('range'),'custom');
+  await page.locator('#fullPromotionHistory').click();
+  await page.waitForFunction(()=>!document.getElementById('searchBtn').disabled);
+  assert.equal(calls.filter(u=>u.pathname==='/api/search').at(-1).searchParams.get('dateFrom'),'0001-01-01');
+  assert.equal(new URL(page.url()).searchParams.get('identity'),'1:1:11','the fresh all-history response resolves this single trajectory');
+});
+
+test('group navigation clears stale player state and round overrides remain scoped unless explicitly applied to all',async t=>{
+  const {page}=await fixture(t,(route,url)=>{
+    if(url.pathname==='/api/live-event')return json(route,{groups:[{group_id:'1',group_name:'甲组',live:true},{group_id:'2',group_name:'乙组',live:true}]});
+    if(url.pathname==='/api/live-group')return json(route,{group_id:url.searchParams.get('group_id'),total_rounds:Number(url.searchParams.get('total_rounds'))||6,
+      completed_rounds:1,known_pairing_rounds:1,players:[{id:'11',name:'甲',score:2},{id:'12',name:'乙',score:0}]});
+    throw new Error(`Unexpected API: ${url}`);
+  });
+  await page.goto(`${origin}/live-prediction.html?event_id=1&group_id=1`);
+  await page.locator('#liveTotalRoundsInput').waitFor();await page.locator('#liveTotalRoundsInput').fill('8');await page.locator('#liveTotalRoundsInput').dispatchEvent('change');
+  await page.locator('#liveGroupSelect').selectOption('2');
+  await page.waitForFunction(()=>document.getElementById('liveTotalRoundsInput')?.value==='6');
+  assert.equal(new URL(page.url()).searchParams.get('group_id'),'2');
+  assert.equal(new URL(page.url()).searchParams.get('participant_id'),null);
+  await page.locator('#liveTotalRoundsInput').fill('5');await page.locator('#liveTotalRoundsInput').dispatchEvent('change');
+  await page.reload();await page.waitForFunction(()=>document.getElementById('liveTotalRoundsInput')?.value==='5');
+  await page.locator('#liveRoundScope').check();
+  await page.locator('#liveTotalRoundsInput').fill('7');await page.locator('#liveTotalRoundsInput').dispatchEvent('change');
+  await page.locator('#liveGroupSelect').selectOption('1');
+  await page.waitForFunction(()=>document.getElementById('liveTotalRoundsInput')?.value==='7');
+});
+
+test('prediction refresh binds the scenario to its opponent, clears changed scenarios and prioritizes mobile results',async t=>{
+  let changed=false;
+  const {page,calls}=await fixture(t,(route,url)=>{
+    if(url.pathname==='/api/live-event')return json(route,{groups:[{group_id:'1',group_name:'3段组',live:true}]});
+    if(url.pathname==='/api/live-group')return json(route,{total_rounds:7,completed_rounds:6,known_pairing_rounds:7,players:[{id:'11',name:'甲',score:8}]});
+    if(url.pathname==='/api/live-prediction')return json(route,{player:{id:'11',name:'甲'},current:{rank:6,score:8},
+      snapshot_at:Date.now(),total_rounds:7,completed_rounds:6,known_pairing_rounds:7,simulations:3000,
+      next_opponent:{id:changed?'13':'12',name:changed?'丙':'乙',bout:7},next_result:changed?'':url.searchParams.get('next_result')||'',scenario_reset:changed,
+      top_n:[{n:1,probability_min:.3,probability_max:.5}],rank_intervals:[{rank:3,rank_max:5,count:1500,probability:.5}]});
+    throw new Error(`Unexpected API: ${url}`);
+  });
+  await page.setViewportSize({width:390,height:844});
+  await page.goto(`${origin}/live-prediction.html?event_id=1&group_id=1&participant_id=11`);
+  await page.locator('.live-probability-row').waitFor();
+  await page.locator('[data-next-result="win"]').click();
+  await page.waitForFunction(()=>document.querySelector('[data-next-result="win"]')?.getAttribute('aria-pressed')==='true');
+  const request=calls.filter(u=>u.pathname==='/api/live-prediction').at(-1);
+  assert.equal(request.searchParams.get('next_bout'),'7');assert.equal(request.searchParams.get('next_opponent_id'),'12');
+  changed=true;await page.locator('#recalculatePredictionBtn').click();
+  await page.getByText('对阵已变化，已清除旧的胜负设定。',{exact:true}).waitFor();
+  assert.equal(new URL(page.url()).searchParams.get('next_result'),null);
+  const dir=path.join(root,'work','ui-hardening');fs.mkdirSync(dir,{recursive:true});
+  for(const width of [1440,390,320]) {
+    await page.setViewportSize({width,height:844});
+    assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true,`prediction overflow at ${width}`);
+    await page.screenshot({path:path.join(dir,`prediction-upgrade-${width}.png`),fullPage:true});
+    assert.ok((await page.locator('.live-next-opponent').boundingBox()).y<600,`opponent visible at ${width}`);
+    assert.ok((await page.locator('#liveTopNProbability').boundingBox()).y<844,`top N visible at ${width}`);
+    await page.screenshot({path:path.join(dir,`prediction-upgrade-${width}.png`),fullPage:true});
+  }
+});
+
+test('live refresh is foreground-only and never starts an unconfirmed province search',async t=>{
+  const {page,calls}=await fixture(t,(route,url)=>{
+    if(url.pathname==='/api/live-event')return json(route,{groups:[{group_id:'1',group_name:'3段组',live:true}]});
+    if(url.pathname==='/api/live-group')return json(route,{snapshot_at:Date.now(),total_rounds:7,completed_rounds:1,known_pairing_rounds:1,players:[{id:'11',name:'甲',score:2}]});
+    throw new Error(`Unexpected API: ${url}`);
+  });
+  await page.clock.install();await page.goto(`${origin}/live-prediction.html`);await page.clock.fastForward(120000);
+  assert.equal(calls.some(u=>u.pathname==='/api/live-events'),false);
+  await page.goto(`${origin}/live-prediction.html?event_id=1&group_id=1`);await page.locator('.live-table').waitFor();
+  const initial=calls.filter(u=>u.pathname==='/api/live-group').length;
+  await page.evaluate(()=>Object.defineProperty(document,'hidden',{value:true,configurable:true}));await page.clock.fastForward(60000);
+  assert.equal(calls.filter(u=>u.pathname==='/api/live-group').length,initial);
+  await page.evaluate(()=>{Object.defineProperty(document,'hidden',{value:false,configurable:true});document.dispatchEvent(new Event('visibilitychange'));});
+  await page.waitForFunction(()=>!document.getElementById('refreshLiveGroupBtn').disabled);
+  assert.ok(calls.filter(u=>u.pathname==='/api/live-group').length>initial);
+});
+
 test('search separates identities, rejects stale evaluations, and binds actions to result context', async t => {
   const {page,calls} = await fixture(t, async (route,url) => {
     if (url.pathname === '/api/search') return route.fulfill({contentType:'text/event-stream',body:sse([
@@ -331,17 +422,19 @@ test('prediction links restore seed, result scenario and chosen ranking assumpti
     if(url.pathname==='/api/live-event') return json(route,{total_rounds:10,groups:[{group_id:'1',group_name:'公开组',pnumber:2,live:true}]});
     if(url.pathname==='/api/live-group') return json(route,{group_id:'1',total_rounds:10,completed_rounds:9,known_pairing_rounds:10,players:[{id:'11',name:'甲',score:16}]});
     if(url.pathname==='/api/live-prediction') return json(route,{player:{id:'11',name:'甲'},current:{rank:1,score:16,opponent_score:80},total_rounds:10,
-      completed_rounds:9,known_pairing_rounds:10,simulations:3000,next_bout:10,next_opponent:{bout:10,name:'乙'},next_result:'win',
+      completed_rounds:9,known_pairing_rounds:10,simulations:3000,next_bout:10,next_opponent:{id:'12',bout:10,name:'乙'},next_result:'win',
       model:{version:'test-model',seed:'shared-seed',snapshot_fingerprint:'test-fingerprint'},probabilities:[{rank:1,probability:1,count:3000}]});
     throw new Error(`Unexpected API: ${url}`);
   });
-  await page.goto(`${origin}/live-prediction.html?event_id=1&group_id=1&participant_id=11&total_rounds=10&seed=shared-seed&next_result=win&ranking_rule=score-opponent-score`);
+  await page.goto(`${origin}/live-prediction.html?event_id=1&group_id=1&participant_id=11&total_rounds=10&seed=shared-seed&next_result=win&next_bout=10&next_opponent_id=12&ranking_rule=score-opponent-score`);
   await page.locator('.live-probability-row').waitFor();
   const request=calls.find(u=>u.pathname==='/api/live-prediction');
   assert.equal(request.searchParams.get('seed'),'shared-seed');
   assert.equal(request.searchParams.get('next_result'),'win');
+  assert.equal(request.searchParams.get('next_opponent_id'),'12');
   assert.equal(request.searchParams.get('ranking_rule'),'score-opponent-score');
   assert.equal(await page.locator('#liveRankingRule').inputValue(),'score-opponent-score');
+  await page.locator('.prediction-settings summary').click();
   assert.match(await page.locator('#livePredictionPanel').innerText(),/规则未核实/);
 });
 
@@ -400,7 +493,7 @@ test('an old six-round link adopts confirmed event rounds before querying and op
   assert.equal(new URL(page.url()).searchParams.get('total_rounds'),'7');
   assert.match(await page.locator('#livePredictionPanel').innerText(),/路清欢/);
   assert.match(await page.locator('#livePredictionPanel').innerText(),/赛事确认/);
-  assert.equal(await page.evaluate(()=>localStorage.getItem('goSearch.liveTotalRounds.70886')),'7');
+  assert.equal(await page.evaluate(()=>localStorage.getItem('goSearch.liveTotalRounds.70886')),null,'official configuration is not persisted as a manual all-group override');
 });
 
 test('head-to-head played records fit mobile and preserve accessible unit details',async t=>{

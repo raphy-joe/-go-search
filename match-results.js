@@ -55,6 +55,13 @@ function isPlayedMatch(row) {
   return matchResultForSide(row, 'p1') !== null;
 }
 
+function isCompetitiveMatch(row) {
+  if (!row || !row.p1_id || !row.p2_id || row.p1_id === row.p2_id) return false;
+  if ([row.p1_id,row.p2_id].some(id=>!/^\d+$/.test(String(id)) || Number(id)===0)) return false;
+  if ([row.p1_result,row.p2_result].some(code=>['4','6'].includes(String(code)))) return false;
+  return isPlayedMatch(row);
+}
+
 function isCompleteMatchCache(rows, rounds) {
   if (!rows.length || !rows.every(isPlayedMatch)) return false;
   const completedBouts = new Set(rows.map(row => parseInt(row.bout, 10) || 0).filter(Boolean));
@@ -69,6 +76,7 @@ module.exports = {
   hasValidResultCode,
   isCompleteMatchCache,
   isPlayedMatch,
+  isCompetitiveMatch,
   matchResultForSide,
   matchScoreForSide,
   resolveMatchResult,

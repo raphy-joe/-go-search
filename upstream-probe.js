@@ -1,6 +1,7 @@
 'use strict';
 const response = require('./yunbisai-response');
 const { createPublishedResultsClient } = require('./yunbisai-results');
+const {validateMatchHistory}=require('./match-integrity');
 
 const DEFAULT_SAMPLES = Object.freeze([
   { eventId: '70886', groupId: '349073', formal: true },
@@ -49,8 +50,6 @@ async function probeUpstream({ fetchText, samples = DEFAULT_SAMPLES, now = Date.
         if (!roster.has(id) || seen.has(id)) throw new Error('DUPLICATE_OR_UNKNOWN_ROUND_PLAYER');
         seen.add(id);
       }
-      const active = players.filter(player => Number(player.vicsum) + Number(player.faisum) + Number(player.deusum) > 0);
-      if (sheet.rows.length && active.some(player => !seen.has(player.participantid))) throw new Error('INCOMPLETE_ROUND_ROSTER');
     }
     const published = createPublishedResultsClient();
     const final = await published(sample.groupId, { fetchText: (url, options, retries) => fetchText(url, { ...options, priority: 'background' }, retries),
@@ -67,6 +66,13 @@ async function probeUpstream({ fetchText, samples = DEFAULT_SAMPLES, now = Date.
           || row.draw !== player.deusum || row.cloud_rank !== Number(player.compositor));
       }).length;
       if (differences) findings.push({ severity: 'warning', check: `group-${sample.groupId}`, code: 'LEGACY_FORMAL_DIVERGENCE', count: differences });
+    } else {
+      const sheets=[first];
+      for(let bout=2;bout<total;bout++)sheets.push(response.matchRound(await read(`${base}Againstplan?groupid=${sample.groupId}&team=0&bout=${bout}&callback=cb`),sample.groupId));
+      if(total>1)sheets.push(last);
+      const rows=sheets.flatMap((sheet,index)=>sheet.rows.map(row=>({bout:index+1,p1_id:String(row.p1id||'0'),p2_id:String(row.p2id||'0'),
+        p1_result:row.p1_result,p2_result:row.p2_result,p1_score:row.p1_score,p2_score:row.p2_score})));
+      validateMatchHistory(rows,players.map(p=>({id:p.participantid,win:p.vicsum,lose:p.faisum,draw:p.deusum})),total);
     }
     return { participants: players.length, legacy_rounds: total, formal_rounds: final.report?.rounds || null, legacy_formal_differences: differences };
   });

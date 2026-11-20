@@ -6,6 +6,7 @@ const fetch = (url, options) => limitedFetch(rawFetch, url, options);
 const { isGoGroup } = require('./sport-filter');
 const { fetchEventGroups } = require('./yunbisai-groups');
 const upstreamResponse = require('./yunbisai-response');
+const {beginTask}=require('./task-journal');
 const { fetchTextWithRetry } = require('./upstream-client');
 const { createPublishedResultsClient } = require('./yunbisai-results');
 const {
@@ -76,6 +77,7 @@ async function runIndex({ province = '', dateFrom, dateTo, force = false, limit 
     stopRequested: false,
   };
 
+  const journal=beginTask('index',()=>state);
   try {
     const events = await queryEventsForIndex({ province, dateFrom, dateTo, force, limit,
       retryOnly, respectRetrySchedule });
@@ -98,6 +100,7 @@ async function runIndex({ province = '', dateFrom, dateTo, force = false, limit 
           }
           state.groupsIndexed += result.groupCount;
           state.participantsIndexed += result.participantCount;
+          journal.flush();
           if (state.eventsIndexed % 20 === 0 || !queue.length) {
             console.log(`[Indexer] ${state.eventsIndexed}/${state.totalEvents} events, ${state.participantsIndexed} participants.`);
           }
@@ -131,6 +134,7 @@ async function runIndex({ province = '', dateFrom, dateTo, force = false, limit 
     state.running = false;
     state.currentEvent = null;
     activeControllers.clear();
+    await journal.finish();
   }
 }
 

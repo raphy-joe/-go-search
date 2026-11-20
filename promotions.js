@@ -100,6 +100,7 @@ async function estimatePromotionHistory({ name, province = '', dateFrom = '0000-
     const groups = await getGroupsForEvent(row.event_id, eventGroups);
     const context = {
       province: row.provincename,
+      date: row.min_time,
       eventGroups: groups,
     };
     const rule = extractPromotionRule(notice.text, row.group_name, level, context)
@@ -637,7 +638,7 @@ function targetLabelBySteps(level, steps, context = {}) {
   if (!Number.isFinite(n) || n <= 0) return null;
   if (level.kind === 'dan') return `${level.current + n}段`;
 
-  const ladder = inferLevelLadder(context.eventGroups);
+  const ladder = provincialLevelLadder(context);
   if (!ladder || !ladder.length) return null;
   const idx = ladder.indexOf(level.current);
   if (idx < 0) return null;
@@ -646,21 +647,21 @@ function targetLabelBySteps(level, steps, context = {}) {
   return `${targetIdx - ladder.length + 1}段`;
 }
 
-function inferLevelLadder(eventGroups) {
-  const levels = [...new Set((eventGroups || []).map(g => {
-    const m = String(g.group_name || '').match(/(\d+)\s*级组/);
-    return m ? parseInt(m[1], 10) : null;
-  }).filter(n => Number.isFinite(n)))];
-  if (levels.length < 2) return null;
-  return levels.sort((a, b) => b - a);
+function provincialLevelLadder(context = {}) {
+  const entry=catalog.provinces[context.province];
+  const provenance=entry?.ladder_provenance;
+  const date=String(context.date || '').slice(0,10);
+  if (!provenance || !Array.isArray(entry.level_ladder)) return null;
+  if (provenance.effective_from && (!date || date<provenance.effective_from)) return null;
+  if (provenance.effective_to && (!date || date>provenance.effective_to)) return null;
+  return [...entry.level_ladder];
 }
 
 async function inferPromotionFromLaterGroups({ item, stats, rule, chronological, eventGroups }) {
   const currentDate = item.row.min_time || '';
   if (!canInferPromotionFromLaterGroups(item.row, rule)) return { promoted: false };
 
-  const currentGroups = await getGroupsForEvent(item.row.event_id, eventGroups);
-  const currentLadder = inferLevelLadder(currentGroups);
+  const currentLadder = provincialLevelLadder({province:item.row.provincename,date:item.row.min_time});
 
   for (const later of chronological) {
     if ((later.row.min_time || '') <= currentDate) continue;
@@ -888,4 +889,6 @@ module.exports = {
   extractPromotionRule,
   genericAssociationRule,
   decidePromotion,
+  targetLabelBySteps,
+  provincialLevelLadder,
 };

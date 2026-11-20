@@ -27,10 +27,13 @@ function validateQuery(req, res, next) {
     if (['name','playerA','playerB'].includes(key) && (!value.trim() || value.length > 64)) return fail();
     if (key === 'province' && value.length > 32) return fail();
     if (key === 'ranking_rule' && !['cloud-total-score','score-opponent-score'].includes(value)) return fail();
+    if (key === 'win_model' && !['equal-strength','indexed-performance'].includes(value)) return fail();
+    if (key === 'pairing_system' && !['swiss','round-robin','published-only'].includes(value)) return fail();
+    if (key === 'next_opponent_id' && !/^\d{1,15}$/.test(value)) return fail();
     if (key === 'seed' && !/^[\w:.-]{1,160}$/.test(value)) return fail();
     if (['event_id','group_id','participant_id','player_id'].includes(key) && !/^\d{1,15}$/.test(value)) return fail();
     if (['dateFrom','dateTo'].includes(key) && !validDate(value)) return fail();
-    const bounds = { rounds:[1,30], total_rounds:[0,30], simulations:[200,8000], limit:[1,600], yearFrom:[1900,2100], yearTo:[1900,2100] }[key];
+    const bounds = { rounds:[1,30], total_rounds:[0,30], next_bout:[1,30], simulations:[200,8000], limit:[1,600], yearFrom:[1900,2100], yearTo:[1900,2100] }[key];
     if (bounds && (!/^\d+$/.test(value) || Number(value) < bounds[0] || Number(value) > bounds[1])) return fail();
   }
   if (q.dateFrom && q.dateTo && q.dateFrom > q.dateTo) return fail();

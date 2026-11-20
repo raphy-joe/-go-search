@@ -5,6 +5,7 @@ function parseGroupL(groupName) {
   const g = groupName.trim();
   if (/启蒙|吃子|入门|幼儿|棋趣/.test(g)) return null;
   if (/定段/.test(g)) return 25.3;
+  if (isMixedDanGroup(g)) return null;
 
   const rangeM = g.match(/(\d+)\s*[~\-－—至到]\s*(\d+)\s*级/);
   if (rangeM) {
@@ -31,12 +32,20 @@ function parseGroupL(groupName) {
   return null;
 }
 
+function isMixedDanGroup(value) {
+  const g=String(value || '');
+  return /\d+\s*(?:段)?\s*[-~－—～至到]\s*\d+\s*段/.test(g)
+    || (g.match(/\d+\s*段/g) || []).length>1
+    || /\d+\s*级.*\d+\s*段|\d+\s*段.*\d+\s*级/.test(g);
+}
+
 function isOpenGroup(groupName) {
   return /公开/.test(groupName || '');
 }
 
 function parseAgeGradeL(groupName, eventTitle, organizer) {
   if (!groupName) return null;
+  if (isMixedDanGroup(groupName)) return null;
   const g = groupName.trim();
   const isAge = /[一二三四五六]年级|低年级|高年级|小学.*组|儿童.*组|少儿.*组|初中|中学生?组|U\d+|\d+\s*岁|[甲乙丙丁ABCDＡＢＣＤ]组/.test(g);
   if (!isAge) return null;
@@ -113,4 +122,4 @@ function rowBase(row) {
 }
 
 
-module.exports = { parseGroupL, rowBase };
+module.exports = { parseGroupL, rowBase, isMixedDanGroup };

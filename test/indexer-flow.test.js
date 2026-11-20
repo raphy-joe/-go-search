@@ -21,7 +21,7 @@ test('typed group discovery plus partial participant errors preserve complete gr
   const root=path.resolve(__dirname,'..');
   const context={console:{log(){},warn(){},error(){}},module:{exports:{}},process:{env:{}},URLSearchParams,AbortController,
     setTimeout:callback=>setTimeout(callback,0),clearTimeout,
-    require:name=>name==='./db'?db:name==='node-fetch'?rawFetch:require(name.startsWith('.')?path.join(root,name):name)};
+    require:name=>name==='./task-journal'?{beginTask:()=>({flush(){},async finish(){}})}:name==='./db'?db:name==='node-fetch'?rawFetch:require(name.startsWith('.')?path.join(root,name):name)};
   vm.runInNewContext(fs.readFileSync(path.join(root,'indexer.js'),'utf8'),context);
   const indexer=context.module.exports;
   await indexer.runIndex({force:true});

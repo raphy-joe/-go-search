@@ -10,7 +10,7 @@ const match = bout => ({ group_id: '8', bout, p1_id: '1', p2_id: '2', p1_name: '
 const upstream = bout => ({ p1id: '1', p2id: '2', p1: 'A', p2: 'B', p1_result: '1', p2_result: '2', p1_score: 2, p2_score: 0 });
 const oldCache = (rows = [match(1), match(2), match(3)], updated_at = Date.now() - 8 * 86400000) => ({ rows, status: { rounds: 3, updated_at, last_error: '' } });
 
-function load({ cache = { rows: [], status: null }, response, storeResult = true, persisted } = {}) {
+function load({ cache = { rows: [], status: null }, response, storeResult = true, persisted,roster } = {}) {
   const calls = [], writes = [], qualityChecks = [];
   let current = cache;
   const app = { set() {}, use() {}, listen() {}, get() {}, post() {} };
@@ -33,6 +33,9 @@ function load({ cache = { rows: [], status: null }, response, storeResult = true
     'node-cron': { schedule() {} },
     'node-fetch': async url => {
       if (new URL(url).pathname.includes('/competition/')) return { ok:true, text:async()=>JSON.stringify({error:0,datArr:[]}) };
+      if (new URL(url).pathname.endsWith('/Eventpart')) return {ok:true,text:async()=>JSON.stringify({error:0,datArr:{rows:roster || [
+        {participantid:'1',participantname:'A',vicsum:3,faisum:0,deusum:0,integral:6},
+        {participantid:'2',participantname:'B',vicsum:0,faisum:3,deusum:0,integral:0}]}})};
       const bout = Number(new URL(url).searchParams.get('bout'));
       calls.push(bout);
       const data = response ? await response(bout, calls) : { error: 0, datArr: { rows: [upstream(bout)] } };
@@ -73,6 +76,13 @@ test('a cold partial download fails without persisting data or exclusions', asyn
   await assert.rejects(fixture.run(3), /INCOMPLETE_MATCH_ROUND/);
   assert.equal(fixture.writes.length, 0);
   assert.equal(fixture.qualityChecks.length, 0);
+});
+
+test('a cold nonempty but severely truncated seven-round download never reaches storage or quarantine',async()=>{
+  const roster=Array.from({length:100},(_,i)=>({participantid:String(i+1),participantname:`P${i+1}`,vicsum:4,faisum:3,deusum:0,integral:8}));
+  const fixture=load({roster});
+  await assert.rejects(fixture.run(7),/INCOMPLETE_MATCH_COVERAGE/);
+  assert.equal(fixture.writes.length,0);assert.equal(fixture.qualityChecks.length,0);
 });
 
 test('a fresh cache with an interior hole is refetched before quality assessment', async () => {

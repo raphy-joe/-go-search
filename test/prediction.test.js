@@ -8,6 +8,8 @@ const fixture=()=>({players:[{id:'1',name:'A',score:6,win:3,lose:0},{id:'2',name
   matchData:{rows:[game(1,'1','4'),game(1,'2','3'),game(2,'1','3'),game(2,'2','4'),game(3,'1','2'),game(3,'3','4')],
     totalRounds:3,completedRounds:3,knownPairingRounds:3},snapshotAt:1});
 const options=snapshot=>({snapshot,groupId:'9',participantId:'1',simulations:200,requestedTotalRounds:3});
+const withoutSampling=rows=>rows.map(({sampling_interval,...row})=>row);
+const topBounds=({sampling_min,sampling_max,...row})=>row;
 
 test('missing historical rounds cannot be replayed on top of official totals',()=>{
   const snapshot=fixture();snapshot.matchData.rows=snapshot.matchData.rows.filter(r=>r.bout!==2);snapshot.matchData.completedRounds=1;
@@ -19,7 +21,8 @@ test('missing pairings and duplicate player appearances reject prediction',()=>{
 });
 test('completed tournaments retain deterministic ranks and do not gain scores',()=>{
   const result=predictPlayerRank(options(fixture()));
-  assert.equal(result.current.score,6);assert.deepEqual(result.probabilities,[{rank:1,count:200,probability:1}]);
+  assert.equal(result.current.score,6);assert.deepEqual(withoutSampling(result.probabilities),[{rank:1,count:200,probability:1}]);
+  assert.ok(result.probabilities[0].sampling_interval.low>.98);
 });
 test('an unpublished future round is simulated without exposing fictional pairings',()=>{
   const result=predictPlayerRank({...options(fixture()),requestedTotalRounds:4});
@@ -54,11 +57,11 @@ test('an unscored absence does not block the field or get simulated as a bye win
     assert.doesNotThrow(()=>validatePredictionSnapshot(snapshot));
     const result=predictPlayerRank({...options(snapshot),participantId:'5',includeDistribution:true});
     assert.equal(result.current.score,0);
-    assert.deepEqual(result.probabilities,[{rank:5,count:200,probability:1}]);
+    assert.deepEqual(withoutSampling(result.probabilities),[{rank:5,count:200,probability:1}]);
     const future=predictPlayerRank({...options(snapshot),participantId:'5',requestedTotalRounds:4});
     assert.equal(future.model.pairing_players,4);
     assert.equal(future.next_opponent,null);
-    assert.deepEqual(future.probabilities,[{rank:5,count:200,probability:1}]);
+    assert.deepEqual(withoutSampling(future.probabilities),[{rank:5,count:200,probability:1}]);
   }
 });
 
@@ -90,9 +93,10 @@ test('unresolved tied places never count as guaranteed top-N slots', () => {
       p1_result:'3',p2_result:'3',p1_score:1,p2_score:1 })), totalRounds:1,completedRounds:1,knownPairingRounds:1 }, snapshotAt:1 };
   const result = predictPlayerRank({ ...options(snapshot), requestedTotalRounds:1 });
   assert.deepEqual(result.rank_intervals, [{ rank:1, rank_max:4, count:200, probability:1 }]);
-  assert.deepEqual(result.top_n[0], { n:1, probability_min:0, probability_max:1 });
-  assert.deepEqual(result.top_n[2], { n:3, probability_min:0, probability_max:1 });
-  assert.deepEqual(result.top_n[3], { n:4, probability_min:1, probability_max:1 });
+  assert.deepEqual(topBounds(result.top_n[0]), { n:1, probability_min:0, probability_max:1 });
+  assert.deepEqual(topBounds(result.top_n[2]), { n:3, probability_min:0, probability_max:1 });
+  assert.deepEqual(topBounds(result.top_n[3]), { n:4, probability_min:1, probability_max:1 });
+  assert.ok(result.top_n[3].sampling_min>.98);
   assert.equal(result.assumptions.ranking.verified, false);
   assert.equal(result.probability_semantics, 'unresolved-tie-bounds');
 });
@@ -109,14 +113,12 @@ test('top-N probability bounds are monotone and derive from every simulation, no
   assert.equal(result.top_n.at(-1).probability_min, 1);
 });
 
-test('corrected round results reconcile stale statistics even when the number of played games is unchanged', () => {
+test('same-count outcome conflicts cannot overwrite a fresh summary from potentially older round caches', () => {
   const snapshot=fixture();
   snapshot.matchData.rows[0]={...game(1,'1','4'),p1_result:'2',p2_result:'1',p1_score:0,p2_score:2};
-  const result=predictPlayerRank(options(snapshot));
-  assert.equal(result.current.score,4);
-  assert.equal(result.current.win,2);
-  assert.equal(result.current.lose,1);
-  assert.equal(result.score_updates_applied,true);
+  assert.throws(()=>predictPlayerRank(options(snapshot)),/积分摘要与对局/);
+  const {reconcileLivePlayers}=require('../prediction-engine');
+  assert.equal(reconcileLivePlayers(snapshot.players,snapshot.matchData.rows).players[0].score,6);
 });
 
 test('double forfeits settle the round without awarding a win, draw or a next-match scenario',()=>{

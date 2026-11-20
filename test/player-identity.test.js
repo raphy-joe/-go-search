@@ -39,3 +39,10 @@ test('ambiguous profiles need selection, and explicit record anchors resolve the
 test('ordinary growth within the home region does not split a player',()=>{
   assert.equal(partitionPlayerRows([row(1,'四川省','1段组',{min_time:'2024-08-01'}),row(2,'四川省','5段组')]).length,1);
 });
+
+test('contemporaneous conflicting strength within one province is not silently merged',()=>{
+  const rows=[row(1,'四川省','1段组',{org:'成都甲棋院',city_name:'成都'}),
+    row(2,'四川省','5段组',{org:'绵阳乙棋院',city_name:'绵阳'})];
+  assert.equal(partitionPlayerRows(rows).length,2);
+  assert.equal(selectIdentity(partitionPlayerRows(rows)),null);
+});

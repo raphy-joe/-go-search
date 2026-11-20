@@ -46,8 +46,10 @@ async function startHeadToHeadSearch(playerA = h2hPlayerAInput.value.trim(), pla
   if(currentQuery && (currentQuery.playerA!==playerA || currentQuery.playerB!==playerB || currentQuery.province!==province)) window.PageView?.resetScroll();
   currentQuery = Object.freeze({ playerA, playerB, province });
   window.PageView?.update({playerA,playerB,province});
-  const { dateFrom, dateTo } = getRecentTwoYearRange();
-  const queryKey = JSON.stringify([playerA, playerB, province]);
+  const range=window.QueryRange ? window.QueryRange.read() : getRecentTwoYearRange();
+  if(!range)return;
+  const { dateFrom, dateTo } = range;
+  const queryKey = JSON.stringify([playerA, playerB, province,dateFrom,dateTo]);
   if (queryKey !== identityQueryKey) selectedIdentities = { a:'', b:'' };
   identityQueryKey = queryKey;
   const version = ++h2hRequestVersion;

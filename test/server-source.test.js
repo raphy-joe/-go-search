@@ -61,6 +61,14 @@ test('server starts without source integration even with its former environment 
   assert.equal(dependencies.some(name => /road19|source-records/.test(name)), false);
 });
 
+test('crawler and index status return the cached coverage object rather than destructuring it as a tuple',async()=>{
+  const {routes}=loadServer();
+  for(const route of ['/api/crawl/status','/api/index/status']) {
+    const res=response();await routes.get(route)({},res);
+    assert.equal(res.statusCode,200);assert.equal(res.body.stats.eventCount,1);assert.equal(res.body.running,false);
+  }
+});
+
 test('search only emits Yunbisai index hits and no merged-source status', async () => {
   const { routes } = loadServer();
   const res = response();

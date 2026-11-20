@@ -12,7 +12,7 @@ const {holdOutFinalRound}=require('../scripts/backtest');
 const {predictPlayerRank}=require('../prediction-engine');
 const {rankingRule}=require('../prediction-rules');
 const {createTelemetry,healthAlerts}=require('../operations');
-const {genericAssociationRule,decidePromotion}=require('../promotions');
+const {genericAssociationRule,decidePromotion}=require('./helpers/promotion-module');
 const {check}=require('../scripts/ops-check');
 const {databaseFixture}=require('./helpers/database');
 const game=(bout,a,b)=>({bout,p1_id:a,p2_id:b,p1_result:'1',p2_result:'2',p1_score:2,p2_score:0});

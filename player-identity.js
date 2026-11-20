@@ -31,13 +31,26 @@ function sameGroupCollision(rows, incoming) {
     && String(a.group_id) === String(b.group_id) && String(a.participant_id) !== String(b.participant_id)));
 }
 
+function contemporaneousConflict(rows, incoming) {
+  const at = Date.parse(String(incoming.min_time || '').slice(0,10));
+  return rows.some(other => {
+    const when = Date.parse(String(other.min_time || '').slice(0,10));
+    if (!Number.isFinite(at) || !Number.isFinite(when) || Math.abs(at-when)>45*86400000) return false;
+    const known = value => value && !/^(个人|--|无|无机构)$/.test(value);
+    const differentUnit = known(incoming.org) && known(other.org) && incoming.org !== other.org;
+    const differentCity = known(incoming.city_name) && known(other.city_name) && incoming.city_name !== other.city_name;
+    return (differentUnit || differentCity || at===when) && compareStrength(incoming,[other])==='conflict';
+  });
+}
+
 function partitionPlayerRows(input, notices = new Map()) {
   const rows = [...new Map(input.map(row => [recordKey(row), row])).values()]
     .sort((a,b) => String(a.min_time).localeCompare(String(b.min_time)) || recordKey(a).localeCompare(recordKey(b)));
   const regions = [];
   for (const row of rows) {
     const region = row.provincename || '地区未注明';
-    let profile = regions.find(p => p.region === region && !sameGroupCollision(p.rows, [row]));
+    let profile = regions.find(p => p.region === region && !sameGroupCollision(p.rows, [row])
+      && !contemporaneousConflict(p.rows,row));
     if (!profile) { profile = { region, rows: [] }; regions.push(profile); }
     profile.rows.push(row);
   }
@@ -55,7 +68,7 @@ function partitionPlayerRows(input, notices = new Map()) {
       && comparisons.every(value => value === 'similar') && !sameGroupCollision(primary.rows, candidate.rows)) {
       primary.rows.push(...candidate.rows);
     } else {
-      candidate.reason = comparisons.includes('conflict') ? '不同地区的同期棋力表现存在明显差异'
+      candidate.reason = comparisons.includes('conflict') ? '同期棋力、单位或参赛轨迹存在冲突，暂不自动合并'
         : '尚不能确认与主要参赛地记录属于同一位棋手';
       profiles.push(candidate);
     }

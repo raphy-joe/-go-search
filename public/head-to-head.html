@@ -33,7 +33,7 @@
         <div>
           <p class="eyebrow">HEAD TO HEAD</p>
           <h1>棋手交手记录</h1>
-          <p class="subtitle">近两年同组直接对局</p>
+          <p class="subtitle">同组直接对局</p>
         </div>
         <button type="button" class="icon-button" data-copy-query aria-label="复制查询链接" title="复制查询链接"><img src="icons/copy.svg" alt=""></button>
       </header>
@@ -94,6 +94,7 @@
             <button type="button" id="h2hClearBtn" class="btn-secondary">清空</button>
           </div>
         </div>
+        <div class="query-range"><label for="queryRange">时间范围</label><select id="queryRange" data-query-range><option value="recent">近两年</option><option value="all">全部历史</option><option value="custom">自定义日期</option></select><input type="date" data-date-from aria-label="开始日期" hidden><input type="date" data-date-to aria-label="结束日期" hidden></div>
       </form>
 
       <section id="h2hResult" class="h2h-result" style="display:none" aria-live="polite"></section>
@@ -102,6 +103,7 @@
 
   <script src="request.js"></script>
   <script src="common.js"></script>
+  <script src="query-range.js"></script>
   <script src="h2h.js"></script>
 </body>
 </html>
