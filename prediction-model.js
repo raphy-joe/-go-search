@@ -1,25 +1,27 @@
 'use strict';
-const {partitionPlayerRows,selectIdentity,recordKey}=require('./player-identity');
 const {rowBase}=require('./strength-baseline');
 
-function buildHistoricalPriors({players,anchors,history,notices=new Map(),eventDate,eventId}) {
+function buildHistoricalPriors({players,history,eventDate,eventId}) {
   const end=Date.parse(String(eventDate || '').slice(0,10));
   if(!Number.isFinite(end))return {};
+  const byName=new Map();
+  for(const row of history) {
+    const date=Date.parse(String(row.min_time).slice(0,10));
+    if(!Number.isFinite(date) || date>=end || end-date>180*86400000 || String(row.event_id)===String(eventId))continue;
+    const base=rowBase(row);
+    if(!base)continue;
+    if(!byName.has(row.participant_name))byName.set(row.participant_name,[]);
+    byName.get(row.participant_name).push({row,base});
+  }
   const result={};
   for(const player of players) {
-    const raw=anchors.find(row=>String(row.participant_id)===String(player.id) && row.participant_name===player.name);
-    if(!raw)continue;
-    const anchor={...raw,win:player.win,lose:player.lose,draw:player.draw};
-    const candidates=history.filter(row=>row.participant_name===player.name && String(row.event_id)!==String(eventId)
-      && Date.parse(String(row.min_time).slice(0,10))<end && end-Date.parse(String(row.min_time).slice(0,10))<=180*86400000);
-    const selected=selectIdentity(partitionPlayerRows([...candidates,anchor],notices),recordKey(anchor));
-    const rows=(selected?.rows || []).filter(row=>String(row.event_id)!==String(eventId)).map(row=>({row,base:rowBase(row)})).filter(p=>p.base);
+    const rows=byName.get(player.name) || [];
     const events=new Set(rows.map(p=>String(p.row.event_id))).size;
     const rounds=rows.reduce((n,p)=>n+Number(p.row.win||0)+Number(p.row.lose||0)+Number(p.row.draw||0),0);
     if(events<2 || rounds<8)continue;
     const weighted=rows.map(p=>({rating:p.base.base,weight:Math.min(12,Number(p.row.win||0)+Number(p.row.lose||0)+Number(p.row.draw||0))}));
     result[String(player.id)]={rating:weighted.reduce((sum,p)=>sum+p.rating*p.weight,0)/weighted.reduce((sum,p)=>sum+p.weight,0),
-      events,rounds,window_days:180,source:'identity-anchored-index',cutoff:String(eventDate).slice(0,10)};
+      events,rounds,window_days:180,source:'name-index',cutoff:String(eventDate).slice(0,10)};
   }
   return result;
 }

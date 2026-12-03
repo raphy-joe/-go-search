@@ -797,19 +797,6 @@ async function replaceParticipantsForEvent(event_id, participants) {
   });
 }
 
-async function getIdentityNotices(eventIds) {
-  await initPromise;
-  const ids = [...new Set(eventIds.map(String))];
-  const notices = new Map();
-  for (let offset = 0; offset < ids.length; offset += 400) {
-    const batch = ids.slice(offset, offset + 400);
-    const rows = await all(`SELECT event_id,notice_text FROM event_notice_cache
-      WHERE last_error='' AND event_id IN (${batch.map(() => '?').join(',')})`, batch);
-    for (const row of rows) notices.set(row.event_id, row.notice_text);
-  }
-  return notices;
-}
-
 async function getOperationalCacheHealth() {
   await initPromise;
   const result = await get(`WITH coverage AS (
@@ -982,7 +969,6 @@ module.exports = {
   getLivePairingOverrides,
   replaceLivePairingOverrides,
   getEventNoticeCache,
-  getIdentityNotices,
   getOperationalCacheHealth,
   replaceEventNoticeCache,
   upsertIndexedEvent,

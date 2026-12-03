@@ -9,8 +9,6 @@ const h2hClearBtn = document.getElementById('h2hClearBtn');
 const h2hResult = document.getElementById('h2hResult');
 let h2hRequestVersion = 0;
 let h2hController = null;
-let identityQueryKey = '';
-let selectedIdentities = { a:'', b:'' };
 let currentQuery = null;
 
 function formatDate(d) {
@@ -36,7 +34,7 @@ async function startHeadToHeadSearch(playerA = h2hPlayerAInput.value.trim(), pla
   if (!playerA) { h2hPlayerAInput.focus(); return; }
   if (!playerB) { h2hPlayerBInput.focus(); return; }
   if (playerA === playerB) {
-    showHeadToHeadMessage('请输入两位不同棋手');
+    showHeadToHeadMessage('请输入两个不同的姓名');
     return;
   }
 
@@ -49,9 +47,6 @@ async function startHeadToHeadSearch(playerA = h2hPlayerAInput.value.trim(), pla
   const range=window.QueryRange ? window.QueryRange.read() : getRecentTwoYearRange();
   if(!range)return;
   const { dateFrom, dateTo } = range;
-  const queryKey = JSON.stringify([playerA, playerB, province,dateFrom,dateTo]);
-  if (identityQueryKey && queryKey !== identityQueryKey) selectedIdentities = { a:'', b:'' };
-  identityQueryKey = queryKey;
   const version = ++h2hRequestVersion;
   h2hController?.abort();
   const controller = new AbortController();
@@ -68,13 +63,8 @@ async function startHeadToHeadSearch(playerA = h2hPlayerAInput.value.trim(), pla
       dateFrom,
       dateTo,
     });
-    if (selectedIdentities.a) params.set('identity_a', selectedIdentities.a);
-    if (selectedIdentities.b) params.set('identity_b', selectedIdentities.b);
-    window.PageView?.update({identity_a:selectedIdentities.a,identity_b:selectedIdentities.b});
     const data = await requestJson(`/api/head-to-head?${params}`, { signal: controller.signal });
     if (version !== h2hRequestVersion || controller.signal.aborted) return;
-    if (data.selected_identities) selectedIdentities = data.selected_identities;
-    if (data.identity_required) { renderIdentityChoices(data); return; }
     renderHeadToHeadResult(data);
     window.PageView?.restoreScroll();
   } catch (err) {
@@ -91,9 +81,7 @@ function clearHeadToHeadResult({ clearPlayers = false } = {}) {
   h2hController?.abort();
   h2hController = null;
   h2hBtn.disabled = false;
-  selectedIdentities = { a:'', b:'' };
-  identityQueryKey = '';
-  window.PageView?.update({playerA:'',playerB:'',identity_a:'',identity_b:''});
+  window.PageView?.update({playerA:'',playerB:''});
   if (clearPlayers) {
     h2hPlayerAInput.value = '';
     h2hPlayerBInput.value = '';
@@ -167,12 +155,6 @@ function renderHeadToHeadResult(data) {
       <tbody>${rows}</tbody>
     </table>`;
   if (data.failedGroups) appendRetry(players.a, players.b);
-  if (['a','b'].some(side=>(data.identities?.[side]?.length || 0)>1)) {
-    const change = document.createElement('button');
-    change.type='button'; change.className='btn-secondary'; change.textContent='重新选择棋手';
-    change.addEventListener('click',()=>renderIdentityChoices(data));
-    h2hResult.prepend(change);
-  }
 }
 
 function appendRetry(playerA, playerB) {
@@ -183,25 +165,6 @@ function appendRetry(playerA, playerB) {
   button.textContent = '重试';
   button.addEventListener('click', () => startHeadToHeadSearch(playerA, playerB, province));
   h2hResult.appendChild(button);
-}
-
-function renderIdentityChoices(data) {
-  const province = currentQuery.province;
-  h2hResult.style.display = 'block';
-  h2hResult.innerHTML = `<div class="h2h-title">请确认棋手的参赛轨迹</div><div class="form-row">${['a','b'].map(side => {
-    const choices = data.identities[side] || [];
-    const combined = selectedIdentities[side]?.includes('~') ? `<option value="${esc(selectedIdentities[side])}" selected>已确认的多条轨迹</option>` : '';
-    const options = combined + choices.map(p => `<option value="${esc(p.id)}" ${selectedIdentities[side] === p.id || choices.length===1&&!combined ? 'selected' : ''}>${esc(p.label)} · ${esc(p.orgs.join('、') || '单位未注明')} · ${esc(p.date_from)} 至 ${esc(p.date_to)}</option>`).join('');
-    return `<div class="form-group"><label for="identity-${side}">${esc(data.players[side])}</label><select id="identity-${side}"><option value="">请选择轨迹</option>${options}</select></div>`;
-  }).join('')}<button type="button" id="confirmIdentities" class="btn-primary">确定</button></div>`;
-  document.getElementById('confirmIdentities').addEventListener('click', () => {
-    const a = document.getElementById('identity-a');
-    const b = document.getElementById('identity-b');
-    if (!a.value) { a.focus(); return; }
-    if (!b.value) { b.focus(); return; }
-    selectedIdentities = { a:a.value, b:b.value };
-    startHeadToHeadSearch(data.players.a, data.players.b, province);
-  });
 }
 
 function esc(s) {
@@ -222,6 +185,5 @@ h2hClearBtn.addEventListener('click', () => clearHeadToHeadResult({ clearPlayers
   if (province) h2hProvinceSelect.value = province;
   if (playerA) h2hPlayerAInput.value = playerA;
   if (playerB) h2hPlayerBInput.value = playerB;
-  selectedIdentities = { a:params.get('identity_a') || '', b:params.get('identity_b') || '' };
   if (playerA && playerB) startHeadToHeadSearch(playerA, playerB);
 })();

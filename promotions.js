@@ -77,10 +77,8 @@ const EXTERNAL_PROMOTION_EVIDENCE = [
   },
 ];
 
-async function estimatePromotionHistory({ name, province = '', dateFrom = '0000-01-01', dateTo = '9999-12-31', identityRows, allowExternalEvidence = true }) {
-  const candidatesRows = await queryPromotionCandidates({ name, province, dateFrom, dateTo });
-  const identityKeys = identityRows ? new Set(identityRows.map(r => `${r.event_id}:${r.group_id}:${r.participant_id}`)) : null;
-  const rows = identityKeys ? candidatesRows.filter(r => identityKeys.has(`${r.event_id}:${r.group_id}:${r.participant_id}`)) : candidatesRows;
+async function estimatePromotionHistory({ name, province = '', dateFrom = '0000-01-01', dateTo = '9999-12-31' }) {
+  const rows = await queryPromotionCandidates({ name, province, dateFrom, dateTo });
   const candidates = rows
     .map(row => ({ row, level: parseCandidateLevel(row.group_name) }))
     .filter(item => item.level && !/公益|慈善|网赛|网络赛|线上/.test(item.row.title || ''));
@@ -133,9 +131,7 @@ async function estimatePromotionHistory({ name, province = '', dateFrom = '0000-
   });
   results.push(...analyzed.filter(Boolean));
 
-  const external = getExternalPromotionRecords({ name, province, dateFrom, dateTo });
-  results.push(...external.filter(item => allowExternalEvidence || !identityRows || identityRows.some(r =>
-    r.provincename === item.province && String(r.min_time).slice(0,10) === item.date)));
+  results.push(...getExternalPromotionRecords({ name, province, dateFrom, dateTo }));
   const uniqueResults = normalizePromotionSequence(dedupePromotionResults(results));
   uniqueResults.sort((a, b) => (b.date || '').localeCompare(a.date || ''));
 

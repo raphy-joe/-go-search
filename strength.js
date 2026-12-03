@@ -342,7 +342,6 @@ function aggregateTarget({ name, targetRows, graph, matchMap, dateFrom, dateTo, 
   if (!matchGames) warnings.push('未取得对局明细，主要依据组别与胜负估算');
   if (staleEvents) warnings.push(`${staleEvents} 场比赛使用保留缓存，样本充分度已降级`);
   if (targetRows.some(row=>!rowBase(row))) warnings.push('未将无法确定段位基准的混合组计入棋力');
-  if (cleanOrgs.length >= 4 && !province) warnings.push('同名棋手可能来自多个机构，建议结合省份或机构判断');
 
   used.sort((a, b) => (b.date || '').localeCompare(a.date || '') || b.weight - a.weight);
 
@@ -380,30 +379,28 @@ function aggregateTarget({ name, targetRows, graph, matchMap, dateFrom, dateTo, 
   };
 }
 
-async function computePlayerStrength({ name, province = '', dateTo, getOrFetchGroupMatches, identityRows }) {
+async function computePlayerStrength({ name, province = '', dateFrom, dateTo, getOrFetchGroupMatches }) {
   const cleanName = String(name || '').trim();
   if (!cleanName) throw new Error('missing player name');
   const cleanProvince = province === '__ALL__' ? '' : String(province || '');
-  const end = dateTo ? new Date(dateTo) : new Date();
+  const end = dateTo ? new Date(`${dateTo.slice(0, 10)}T00:00:00`) : new Date();
   const safeDateTo = Number.isNaN(end.getTime()) ? formatDate(new Date()) : formatDate(end);
-  const dateFrom = formatDate(addDays(new Date(`${safeDateTo}T00:00:00`), -STRENGTH_WINDOW_DAYS));
+  const windowStart = formatDate(addDays(new Date(`${safeDateTo}T00:00:00`), -STRENGTH_WINDOW_DAYS));
+  const scopeStart = dateFrom && dateFrom > windowStart ? dateFrom : windowStart;
 
-  const allTargetRows = identityRows
-    ? identityRows.filter(r => String(r.min_time).slice(0,10) >= dateFrom && String(r.min_time).slice(0,10) <= safeDateTo)
-    : await queryParticipants({
+  const allTargetRows = await queryParticipants({
     name: cleanName,
     province: cleanProvince,
-    dateFrom,
+    dateFrom: scopeStart,
     dateTo: `${safeDateTo} 23:59:59`,
   });
-  const selected = { rows: [...allTargetRows].sort((a,b) => String(b.min_time).localeCompare(String(a.min_time))), removed: [] };
-  const targetRows = selected.rows.slice(0, MAX_TARGET_EVENTS);
+  const targetRows = [...allTargetRows].sort((a,b) => String(b.min_time).localeCompare(String(a.min_time))).slice(0, MAX_TARGET_EVENTS);
   if (!targetRows.length) {
     return {
       available: false,
       reason: '近180天内没有可用于评估的云比赛索引记录',
       name: cleanName,
-      scope: { province: cleanProvince || '__ALL__', dateFrom, dateTo: safeDateTo, windowDays: STRENGTH_WINDOW_DAYS },
+      scope: { province: cleanProvince || '__ALL__', dateFrom: scopeStart, dateTo: safeDateTo, windowDays: STRENGTH_WINDOW_DAYS },
       groups: [],
     };
   }
@@ -432,17 +429,13 @@ async function computePlayerStrength({ name, province = '', dateTo, getOrFetchGr
     targetRows: verifiedTargets,
     graph,
     matchMap,
-    dateFrom,
+    dateFrom: scopeStart,
     dateTo: safeDateTo,
     province: cleanProvince,
   });
-  if (selected.rows.length > targetRows.length) {
+  if (allTargetRows.length > targetRows.length) {
     result.warnings = result.warnings || [];
-    result.warnings.push(`同名记录较多，已优先采用最近 ${targetRows.length} 场比赛估算`);
-  }
-  if (selected.removed.length > 0) {
-    result.warnings = result.warnings || [];
-    result.warnings.push(`已排除 ${selected.removed.length} 场疑似同名但级别/地区不一致的记录`);
+    result.warnings.push(`参赛记录较多，已优先采用最近 ${targetRows.length} 条记录估算`);
   }
   return result;
 }

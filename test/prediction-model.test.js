@@ -6,12 +6,14 @@ const {predictPlayerRank,computeCurrentRanking}=require('../prediction-engine');
 const {isCompetitiveMatch}=require('../match-results');
 const row=(id,date,group='5段组')=>({event_id:id,group_id:id,participant_id:id,participant_name:'甲',org:'棋院',
   title:'省围棋段位赛',group_name:group,provincename:'四川省',min_time:date,win:5,lose:2,draw:0});
-test('historical priors are identity anchored and exclude future, current-event and out-of-window data',()=>{
-  const input={players:[{id:'10',name:'甲',win:1,lose:0,draw:0}],anchors:[row('10','2026-10-01')],eventId:'10',eventDate:'2026-10-01',
-    history:[row('1','2026-09-01'),row('2','2026-08-01'),row('3','2026-10-02'),row('4','2025-01-01'),row('10','2026-09-01')]};
+test('historical priors pool exact names and exclude future, current-event and out-of-window data',()=>{
+  const input={players:[{id:'10',name:'甲'},{id:'11',name:'丙'}],eventId:'10',eventDate:'2026-10-01',
+    history:[row('1','2026-09-01'),{...row('2','2026-08-01','2段组'),provincename:'浙江省',org:'另一家棋院'},
+      row('3','2026-10-02'),row('4','2025-01-01'),row('10','2026-09-01'),{...row('5','2026-09-01'),participant_name:'另一个人'}]};
   const priors=buildHistoricalPriors(input);
   assert.equal(priors['10'].events,2);assert.equal(priors['10'].rounds,14);
-  assert.deepEqual(buildHistoricalPriors({...input,anchors:[]}),{});
+  assert.equal(priors['10'].source,'name-index');
+  assert.equal(priors['11'],undefined);
   assert.deepEqual(buildHistoricalPriors({...input,history:[row('1','2026-09-01','3-4段混合组'),row('2','2026-08-01','3-4段组')]}),{});
 });
 test('experimental probabilities are symmetric, bounded and fall back to 50/50 without two priors',()=>{

@@ -42,28 +42,14 @@ rotate credentials, enable 19Road, or change the 180-day strength window.
 - Completed prediction/snapshot caches are bounded. These are single-process
   protections, not distributed admission control or a production load-test result.
 
-## Player Identity
+## Player Queries
 
-- Search returns separate candidate trajectories, not one implicitly merged
-  aggregate. Selecting a trajectory scopes strength, promotions, and head-to-head.
-  Same-group different participant IDs are always separated.
-- The main province is chosen primarily by non-national appearances. Travel alone
-  is not conflicting evidence. Away records join the main trajectory only when
-  every away tournament is a nationwide open and its contemporary strength is
-  similar to the main region. Otherwise records stay separate pending selection.
-- Nationwide eligibility requires an explicit national/international open title
-  or affirmative language in a cached regulation. The word "open" alone is not
-  sufficient; unavailable evidence is not guessed. This does not crawl new
-  regulations during every search and is limited by cached source coverage.
-- Strength comparisons reuse the existing group/performance baseline within
-  180 days: a gap at most 1.25 L is similar, at least 2 L is conflicting, and the
-  middle/unknown range is unresolved. These are configurable-in-code heuristics,
-  not official rank or identity rules. They need calibration against real examples.
-- Normal long-term growth in the main region is not split just because strength
-  changed. Same-province namesakes without contradictory registration evidence
-  are still a residual ambiguity; this is not legal identity verification.
-- Result actions retain the searched name/province and participant anchors even
-  if form fields are edited. Browser opponent caches no longer use names as keys.
+- Search uses exact names, province and date range. No attempt is made to
+  distinguish people with the same name: their records can contribute to the
+  same strength estimate, promotion history or head-to-head search.
+- Result actions retain the submitted scope even if form fields are edited.
+  Individual match records are still fetched and matched by registration ID
+  within their event group, not by name.
 - Promotion output remains the route list only; no confidence or inference text.
 
 ## Security and Operations
@@ -200,7 +186,7 @@ rotate credentials, enable 19Road, or change the 180-day strength window.
 
 Run `npm test`, `npm run test:browser`, and `npm audit`.
 Browser tests use Edge on Windows (Chromium elsewhere), real static pages and
-security headers, with deterministic API fixtures. They cover identity switching,
+security headers, with deterministic API fixtures. They cover direct name queries,
 stale-response isolation, retry, cancel, empty/error distinction, and 1440/390/320
 pixel layouts. Screenshots are written under ignored `work/ui-hardening/`.
 

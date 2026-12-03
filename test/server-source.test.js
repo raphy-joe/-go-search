@@ -20,7 +20,6 @@ function loadServer(overrides = {}, { clock = Date } = {}) {
     getStats: async () => ({ lastUpdated: 1 }),
     getIndexCoverage: async () => ({ eventCount: 1, indexedEventCount: 1, unindexedEventCount: 0 }),
     queryParticipants: async () => indexed,
-    getIdentityNotices: async () => new Map(),
     queryUnindexedEvents: async () => [],
     queryHeadToHeadCandidates: async () => [],
   };
@@ -117,32 +116,64 @@ test('status coalesces coverage reads without scanning the participant storage t
   assert.equal(calls,1);
 });
 
-test('ambiguous identity cannot reach strength or promotion aggregation; explicit choices are filtered', async () => {
+test('search emits all exact-name records but deduplicates the same registration', async () => {
   const row = (id,province) => ({event_id:id,group_id:id,participant_id:'1',participant_name:'Alpha',
     title:'围棋段位赛',group_name:'5段组',min_time:'2026-08-01',provincename:province,win:4,lose:3});
-  const rows=[row('1','四川省'),row('2','浙江省')];
+  const rows=[row('1','四川省'),row('2','浙江省'),row('1','四川省'),{...row('1','四川省'),participant_id:'3'}];
+  const {routes}=loadServer({
+    './db':{initPromise:new Promise(()=>{}),queryParticipants:async()=>rows,queryUnindexedEvents:async()=>[],
+      getIndexCoverage:async()=>({eventCount:2,indexedEventCount:2,unindexedEventCount:0})},
+  });
+  const res=response();
+  await routes.get('/api/search')({query:{name:'Alpha',province:'__ALL__',identity:'1:1:1'}},res);
+  const records=res.chunks.map(chunk=>JSON.parse(chunk.slice(6)));
+  assert.deepEqual(records.map(record=>record.type),['hit','hit','hit','done']);
+  assert.deepEqual(records.slice(0,3).map(record=>[record.event.province,record.player.participantid]),
+    [['四川省','1'],['浙江省','1'],['四川省','3']]);
+});
+
+test('strength and promotions pass only the name and query scope, ignoring old links', async () => {
   const seen=[];
   const {routes}=loadServer({
-    './db':{initPromise:new Promise(()=>{}),queryParticipants:async({name})=>name==='Alpha'?rows:[{...rows[0],participant_name:name}],
-      getIdentityNotices:async()=>new Map(),queryHeadToHeadCandidates:async()=>[],getIndexCoverage:async()=>({unindexedEventCount:2})},
-    './strength':{estimatePlayerStrength:async options=>{seen.push(options);return {available:false};}},
+    './db':{initPromise:new Promise(()=>{})},
+    './strength':{estimatePlayerStrength:async ({getOrFetchGroupMatches,...scope})=>{seen.push(scope);return {available:false};}},
     './promotions':{estimatePromotionHistory:async options=>{seen.push(options);return {items:[]};}},
   });
-  for(const route of ['/api/strength','/api/promotions']) {
-    const blocked=response();await routes.get(route)({query:{name:'Alpha'}},blocked);
-    assert.equal(blocked.statusCode,409);assert.equal(blocked.body.code,'IDENTITY_REQUIRED');
-    assert.equal(seen.length,0);
-    const selected=response();await routes.get(route)({query:{name:'Alpha',identity:'2:2:1'}},selected);
-    assert.equal(selected.statusCode,200);assert.equal(seen.length,1);
-    assert.deepEqual(seen.pop().identityRows.map(r=>r.event_id),['2']);
+  const scope={name:'Alpha',province:'四川省',dateFrom:'2026-01-01',dateTo:'2026-12-01'};
+  for (const [route,dateTo] of [['/api/strength',scope.dateTo],['/api/promotions',scope.dateTo+' 23:59:59']]) {
+    const res=response();
+    await routes.get(route)({query:{...scope,name:' Alpha ',identity:'2:2:1'}},res);
+    assert.equal(res.statusCode,200);
+    assert.deepEqual({...seen.pop()}, {...scope,dateTo});
   }
-  const res=response();await routes.get('/api/head-to-head')({query:{playerA:'Alpha',playerB:'Beta'}},res);
-  assert.equal(res.body.identity_required,true);assert.equal(res.body.identities.a.length,2);
-  const selected=response();
-  await routes.get('/api/head-to-head')({query:{playerA:'Alpha',playerB:'Beta',identity_a:'1:1:1~2:2:1'}},selected);
-  assert.equal(selected.body.selected_identities.a,'1:1:1~2:2:1');
-  assert.equal(selected.body.unindexedEvents,2);
-  assert.equal(selected.body.partial,true);
+});
+
+test('head-to-head checks each candidate group once and counts only boards between its candidate registration IDs', async () => {
+  const calls=[];
+  const candidate={event_id:'42',group_id:'12',group_name:'A',min_time:'2026-08-01',
+    player_a_name:'Alpha',player_b_name:'Beta',player_b_id:'3',player_a_rounds:2,player_b_rounds:2};
+  const board=(bout,p1_id,p2_id)=>({bout,p1_id,p2_id,p1_result:'1',p2_result:'2',p1_score:2,p2_score:0});
+  const rows=[board(1,'1','3'),board(1,'2','4'),board(2,'3','2'),board(2,'1','4')];
+  const {routes}=loadServer({
+    './db':{initPromise:new Promise(()=>{}),getIndexCoverage:async()=>({unindexedEventCount:2}),
+      queryHeadToHeadCandidates:async options=>{
+        assert.deepEqual({...options},{playerA:'Alpha',playerB:'Beta',province:'',dateFrom:'2026-01-01',dateTo:'9999-12-31 23:59:59',limit:300});
+        return [{...candidate,player_a_id:'1'},{...candidate,player_a_id:'2'}];
+      },
+      getGroupMatchCache:async id=>{calls.push(id);return {rows,status:{rounds:2,updated_at:Date.now()}};},
+      updateGroupResultQuality:async()=>({eligible:true}),
+    },
+  });
+  const res=response();
+  await routes.get('/api/head-to-head')({query:{playerA:'Alpha',playerB:'Beta',dateFrom:'2026-01-01',identity_a:'42:12:1'}},res);
+  assert.equal(res.statusCode,200);
+  assert.deepEqual(calls,['12']);
+  assert.equal(res.body.checkedGroups,1);
+  assert.equal(res.body.candidates,2);
+  assert.deepEqual({...res.body.summary},{games:2,win:1,lose:1,draw:0,winRate:0.5});
+  assert.equal(Object.hasOwn(res.body,'identities'),false);
+  assert.equal(res.body.unindexedEvents,2);
+  assert.equal(res.body.partial,true);
 });
 
 test('administrator background tasks outlive the initiating request context', async () => {

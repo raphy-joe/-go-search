@@ -18,17 +18,12 @@ let evtSource = null;
 let hits = 0;
 let currentProvince = '';
 let hitDates  = [];   // parallel to resultsList children, YYYY-MM-DD strings, descending
-let allHits   = [];   // all hit messages, used for strength estimation
+let allHits   = [];   // all hit messages, used for result filters
 let searchSeq = 0;
-let strengthRefreshTimer = null;
 let strengthEvalVersion = 0;
 let queryController = null;
 let queryContext = null;
-let identityProfiles = [];
-let identityMemberships = new Map();
-let identityRequestVersion = 0;
 let resultFilters = {year:'',keyword:'',group:''};
-let linkedIdentity = '';
 
 // ── Compute rolling recent two years range ───────────────────────────────────
 function formatDate(d) {
@@ -56,8 +51,6 @@ function openHeadToHeadPage(playerA = '', playerB = '', context = {}) {
     params.set('dateFrom',queryContext.dateFrom);params.set('dateTo',queryContext.dateTo);
     params.set('range',queryContext.dateFrom==='0001-01-01'?'all':'custom');
   }
-  if (context.identityA) params.set('identity_a', context.identityA);
-  if (context.identityB) params.set('identity_b', context.identityB);
   window.open(`/head-to-head.html?${params}`, '_blank', 'noopener');
 }
 
@@ -71,7 +64,6 @@ document.getElementById('fullPromotionHistory')?.addEventListener('click',()=>{
   startSearch();
 });
 stopBtn.addEventListener('click', () => {
-  if (strengthRefreshTimer) { clearTimeout(strengthRefreshTimer); strengthRefreshTimer = null; }
   if (evtSource) { evtSource.close(); evtSource = null; }
   preservePartialResults();
   progressText.textContent = '已停止，当前为部分结果';
@@ -81,14 +73,10 @@ stopBtn.addEventListener('click', () => {
 
 function preservePartialResults() {
   searchSeq++;
-  identityRequestVersion++;
   strengthEvalVersion++;
   queryController?.abort();
   queryController = new AbortController();
-  queryContext = Object.freeze({ ...queryContext, identity:'', seq:searchSeq });
-  identityProfiles = [];
-  identityMemberships = new Map();
-  clearIdentityNotice();
+  queryContext = Object.freeze({ ...queryContext, seq:searchSeq });
   clearStrengthCard();
   clearPromotionCard();
   resultsList.replaceChildren(...[...allHits].sort((a,b) => (b.event.date || '').localeCompare(a.event.date || '')).map(buildCard));
@@ -104,28 +92,20 @@ function startSearch({ restore = false } = {}) {
   if (!province) { provinceSelect.focus(); return; }
   const range=window.QueryRange ? window.QueryRange.read() : getRecentTwoYearRange();
   if(!range)return;
-  if (!restore) { resultFilters={year:'',keyword:'',group:''}; linkedIdentity=''; window.PageView?.resetScroll(); }
-  window.PageView?.update({name,province,year:resultFilters.year,keyword:resultFilters.keyword,group:resultFilters.group,identity:linkedIdentity});
+  if (!restore) { resultFilters={year:'',keyword:'',group:''}; window.PageView?.resetScroll(); }
+  window.PageView?.update({name,province,...resultFilters});
   document.getElementById('resultFilters').hidden=true;
 
   const seq = ++searchSeq;
   queryController?.abort();
   queryController = new AbortController();
-  identityRequestVersion++;
-  identityProfiles = [];
-  identityMemberships = new Map();
   strengthEvalVersion++;
   currentProvince = province;
-  clearIdentityNotice();
 
   if (evtSource) { evtSource.close(); evtSource = null; }
-  if (strengthRefreshTimer) {
-    clearTimeout(strengthRefreshTimer);
-    strengthRefreshTimer = null;
-  }
 
   const { dateFrom, dateTo, label: dateLabel } = range;
-  queryContext = Object.freeze({ name, province, dateFrom, dateTo, identity: '', seq });
+  queryContext = Object.freeze({ name, province, dateFrom, dateTo, seq });
 
   // Reset UI
   hits = 0;
@@ -159,10 +139,6 @@ function startSearch({ restore = false } = {}) {
     const msg = JSON.parse(e.data);
 
     switch (msg.type) {
-      case 'identities':
-        identityProfiles = msg.profiles || [];
-        identityMemberships = new Map((msg.memberships || []).map(item => [item.key, item.identity_id]));
-        break;
       case 'status':
         progressText.textContent = msg.msg;
         break;
@@ -217,16 +193,14 @@ function startSearch({ restore = false } = {}) {
           progressText.textContent = '搜索完成';
           progressCount.textContent = `共搜索 ${msg.searched} 场赛事，找到 ${hits} 条记录${msg.failed ? `，${msg.failed} 场请求失败` : ''}`;
         }
-        if (strengthRefreshTimer) {
-          clearTimeout(strengthRefreshTimer);
-          strengthRefreshTimer = null;
-        }
         if (hits === 0) {
           clearStrengthCard();
           clearPromotionCard();
           showEmpty(name, province, msg.partial || msg.failed > 0);
         } else {
-          applyIdentitySelection(linkedIdentity || (identityProfiles.length === 1 ? identityProfiles[0].id : ''));
+          populateResultFilters();
+          showStrengthEstimate(seq, name);
+          showPromotionHistory(seq, name, province, dateFrom, dateTo);
         }
         window.PageView?.restoreScroll();
         evtSource.close(); evtSource = null;
@@ -257,8 +231,7 @@ function startSearch({ restore = false } = {}) {
 // ── Build result card ─────────────────────────────────────────────────────────
 function buildCard(msg) {
   const { event, player } = msg;
-  const cardContext = { name: player.name, province: queryContext?.province || currentProvince || '__ALL__',
-    identityA: queryContext?.identity || identityMemberships.get(hitIdentityKey(msg)) || `${event.event_id}:${player.groupid}:${player.participantid}` };
+  const cardContext = { name: player.name, province: queryContext?.province || currentProvince || '__ALL__' };
   const card = document.createElement('div');
   card.className = 'result-card';
   card.dataset.year = String(event.date || '').slice(0,4);
@@ -326,14 +299,13 @@ function buildCard(msg) {
           const score = (m.score > 0 || m.opp_score > 0) ? `<span class="m-score">${Number(m.score) || 0}:${Number(m.opp_score) || 0}</span>` : '';
           return `<tr><td class="bout-num">第${m.bout}轮</td><td><span class="${resultClass}">${resultLabel}</span> ${score}</td>
             <td>${m.bye ? esc(m.opponent) : `<a href="${opponentUrl}" target="_blank" rel="noopener" class="opp-link">${esc(m.opponent)}</a>
-            <button type="button" class="h2h-link" data-opponent="${esc(m.opponent)}" data-opponent-id="${esc(m.opponent_id || '')}">交手</button>`}</td><td class="opponent-org">${esc(m.opponent_org || '')}</td></tr>`;
+            <button type="button" class="h2h-link" data-opponent="${esc(m.opponent)}">交手</button>`}</td><td class="opponent-org">${esc(m.opponent_org || '')}</td></tr>`;
         }).join('');
         const freshness = data.stale ? `<div class="matches-empty">实时读取失败，显示上次成功记录${data.updated_at ? `（${esc(new Date(data.updated_at).toLocaleString())}）` : ''} <button type="button" class="btn-expand" data-retry>重试更新</button></div>` : '';
         panel.innerHTML = `${freshness}<table class="matches-table"><tbody>${rows}</tbody></table>`;
         panel.querySelector('[data-retry]')?.addEventListener('click', () => { loaded = false; loadMatches(); });
         panel.querySelectorAll('.h2h-link').forEach(link => link.addEventListener('click', () => {
-          openHeadToHeadPage(cardContext.name, link.dataset.opponent, { ...cardContext,
-            identityB: link.dataset.opponentId ? `${event.event_id}:${player.groupid}:${link.dataset.opponentId}` : '' });
+          openHeadToHeadPage(cardContext.name, link.dataset.opponent, cardContext);
         }));
       } catch (error) {
         loaded = false;
@@ -370,60 +342,6 @@ function showEmpty(name, province, partial = false) {
     </div>`;
 }
 
-function clearIdentityNotice() {
-  document.getElementById('identityNotice')?.remove();
-}
-
-function hitIdentityKey(hit) {
-  return `${hit.event.event_id}:${hit.player.groupid}:${hit.player.participantid}`;
-}
-
-function applyIdentitySelection(identity) {
-  const ids = identity ? [...new Set(identity.split('~').map(anchor=>identityMemberships.get(anchor)||anchor))].sort() : [];
-  let profiles = identityProfiles.filter(p => ids.includes(p.id));
-  const activeIds = new Set(profiles.map(p=>p.id));
-  const seen = new Set();
-  if (profiles.length !== ids.length || ids.length > 6 || allHits.some(hit => {
-    if (!activeIds.has(identityMemberships.get(hitIdentityKey(hit)))) return false;
-    const key = `${hit.event.event_id}:${hit.player.groupid}`;
-    if (seen.has(key)) return true;
-    seen.add(key);
-    return false;
-  })) {
-    identity = ''; profiles = [];
-    document.getElementById('progressText').textContent = '无法使用原轨迹选择，请重新确认';
-  } else identity = ids.join('~');
-  queryController?.abort();
-  queryController = new AbortController();
-  identityRequestVersion++;
-  strengthEvalVersion++;
-  queryContext = Object.freeze({ ...queryContext, identity });
-  window.PageView?.update({identity});
-  clearStrengthCard();
-  clearPromotionCard();
-  resultsList.innerHTML = '';
-  const visible = identity ? allHits.filter(h => activeIds.has(identityMemberships.get(hitIdentityKey(h)))) : allHits;
-  if (!identity) profiles = identityProfiles;
-  for (const profile of profiles) {
-    if (identityProfiles.length > 1) {
-      const heading = document.createElement('h3');
-      heading.className = 'identity-group-heading';
-      heading.textContent = `${profile.label} · ${profile.orgs.join('、') || '单位未注明'} · ${profile.event_count} 场`;
-      resultsList.appendChild(heading);
-    }
-    const records = visible.filter(h => identityMemberships.get(hitIdentityKey(h)) === profile.id)
-      .sort((a,b) => (b.event.date || '').localeCompare(a.event.date || ''));
-    for (const hit of records) resultsList.appendChild(buildCard(hit));
-  }
-  resultCount.textContent = String(visible.length);
-  renderIdentityNotice();
-  populateResultFilters();
-  if (!identity) return;
-  const { seq, name, province, dateFrom, dateTo } = queryContext;
-  showStrengthEstimate(visible, seq, name);
-  showPromotionHistory(seq, name, province, dateFrom, dateTo);
-}
-
 function populateResultFilters() {
   const section=document.getElementById('resultFilters');
   section.hidden=!allHits.length;
@@ -449,11 +367,6 @@ function applyResultFilters() {
       || !card.dataset.title.toLocaleLowerCase().includes(resultFilters.keyword.trim().toLocaleLowerCase()));
     if(!card.hidden) shown++;
   }
-  for(const heading of resultsList.querySelectorAll('.identity-group-heading')) {
-    let next=heading.nextElementSibling,visible=false;
-    while(next && !next.classList.contains('identity-group-heading')) { if(!next.hidden) visible=true;next=next.nextElementSibling; }
-    heading.hidden=!visible;
-  }
   document.getElementById('resultDisplayed').textContent=`显示 ${shown} / ${cards.length} 场`;
   window.PageView?.update({...resultFilters});
 }
@@ -462,60 +375,21 @@ for(const [id,key,event] of [['resultYear','year','change'],['resultGroup','grou
 }
 document.getElementById('resetResultFilters').addEventListener('click',()=>{resultFilters={year:'',keyword:'',group:''};populateResultFilters();});
 
-function renderIdentityNotice() {
-  clearIdentityNotice();
-  if (identityProfiles.length < 2) return;
-  const notice = document.createElement('aside');
-  notice.id = 'identityNotice';
-  notice.className = 'identity-notice';
-  notice.setAttribute('role', 'status');
-  const choices = identityProfiles.map(profile => `<button type="button" data-identity="${esc(profile.id)}"
-    aria-pressed="${queryContext.identity === profile.id}">${esc(profile.label)} · ${esc(profile.orgs[0] || '单位未注明')}
-    · ${esc(profile.date_from)} 至 ${esc(profile.date_to)}</button>`).join('');
-  const combined = queryContext.identity.includes('~');
-  notice.innerHTML = `
-    <div class="identity-notice-copy">
-      <strong>${identityProfiles.length} 条待区分的同名参赛轨迹</strong>
-      <span>${combined ? '当前统计包含你确认属于同一棋手的轨迹' : queryContext.identity ? '当前统计仅包含选中轨迹' : '记录已分开，棋力和升段历史暂未合并计算'}</span>
-    </div>
-    <div class="identity-notice-actions">${choices}<button type="button" data-identity="">全部轨迹</button></div>
-    <details><summary>确认多条轨迹是同一棋手</summary>
-      ${identityProfiles.map(p=>`<label><input type="checkbox" name="identity-track" value="${esc(p.id)}"
-        ${queryContext.identity.split('~').includes(p.id)?'checked':''}> ${esc(p.label)} · ${esc(p.orgs.join('、') || '单位未注明')} · ${esc(p.date_from)} 至 ${esc(p.date_to)}</label><br>`).join('')}
-      <button type="button" data-confirm-tracks>确认合并查询</button><div data-identity-error role="alert"></div>
-    </details>`;
-  const anchor = document.getElementById('strengthCard') || resultsList;
-  anchor.before(notice);
-  notice.querySelectorAll('[data-identity]').forEach(button => {
-    button.addEventListener('click', () => applyIdentitySelection(button.dataset.identity));
-  });
-  notice.querySelector('[data-confirm-tracks]').addEventListener('click',()=>{
-    const checked = [...notice.querySelectorAll('[name="identity-track"]:checked')].map(input=>input.value);
-    if (checked.length < 2 || checked.length > 6) {
-      notice.querySelector('[data-identity-error]').textContent = '请选择 2 至 6 条轨迹';
-      return;
-    }
-    applyIdentitySelection(checked.join('~'));
-  });
-}
-
 // ── Strength estimation ────────────────────────────────────────────────────────
 // Level scale L: 25级=1, 24级=2, …, 1级=25, 1段=26, 2段=27, …, 8段=33
 
 // ── Path A: skill-level groups (1级组, 3段组, 定段组, 公开组…) ────────────────
 async function showPromotionHistory(seq, playerName, province, dateFrom, dateTo) {
   if (seq !== searchSeq) return;
-  const version = identityRequestVersion;
   const signal = queryController?.signal;
   renderPromotionPending(playerName);
   try {
     const params = new URLSearchParams({ name: playerName, province, dateFrom, dateTo });
-    if (queryContext?.identity) params.set('identity', queryContext.identity);
     const data = await requestJson(`/api/promotions?${params}`, { signal });
-    if (seq !== searchSeq || version !== identityRequestVersion || signal?.aborted) return;
+    if (seq !== searchSeq || signal?.aborted) return;
     renderPromotionCard(data);
   } catch (err) {
-    if (seq !== searchSeq || version !== identityRequestVersion || err.name === 'AbortError') return;
+    if (seq !== searchSeq || err.name === 'AbortError') return;
     renderPromotionError(err);
   }
 }
@@ -615,7 +489,6 @@ async function fetchBackendStrength(playerName) {
     dateFrom: queryContext?.dateFrom || getRecentTwoYearRange().dateFrom,
     dateTo,
   });
-  if (queryContext?.identity) params.set('identity', queryContext.identity);
   return requestJson(`/api/strength?${params}`, { signal: queryController?.signal });
 }
 
@@ -683,7 +556,7 @@ function renderBackendStrengthCard(result) {
   resultsList.before(card);
 }
 
-async function showStrengthEstimate(hits, seq, playerName) {
+async function showStrengthEstimate(seq, playerName) {
   if (seq !== searchSeq) return;
   const evalVersion = ++strengthEvalVersion;
   renderStrengthPending(playerName);
@@ -700,7 +573,7 @@ async function showStrengthEstimate(hits, seq, playerName) {
     card.innerHTML = `<div class="strength-label strength-label--unknown">评估暂不可用</div><div class="strength-note">${esc(error.message)}</div>`;
     const retry = document.createElement('button');
     retry.type = 'button'; retry.className = 'btn-secondary'; retry.textContent = '重试';
-    retry.addEventListener('click', () => showStrengthEstimate(hits, seq, playerName));
+    retry.addEventListener('click', () => showStrengthEstimate(seq, playerName));
     card.appendChild(retry);
     resultsList.before(card);
   }
@@ -736,7 +609,6 @@ function esc(s) {
   const province = params.get('province') || '__ALL__';
   if (!name) return;
   resultFilters={year:params.get('year')||'',keyword:params.get('keyword')||'',group:params.get('group')||''};
-  linkedIdentity=params.get('identity')||'';
   nameInput.value = name;
   provinceSelect.value = province;
   if (provinceSelect.value === province) startSearch({restore:true});

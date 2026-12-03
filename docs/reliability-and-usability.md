@@ -128,8 +128,8 @@ backups and scheduled restore drills still need production configuration.
 ## 11-12. Query and Mobile UX
 
 - Player results filter by year, event keyword and group without another crawl.
-  These filters affect the visible list only; selected-identity strength still
-  uses 180 days and promotion history still uses the full selected trajectory.
+  These filters affect the visible list only. Strength uses at most 180 days,
+  and promotion history uses the full submitted province and date range.
 - Live ranking supports name/unit lookup, keyboard focus, and visible counts.
   New player tabs preserve selected ranking assumptions and total rounds.
 - Search/H2H/live URLs retain query choices and prediction scenarios. Copy-link

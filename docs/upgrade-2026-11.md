@@ -1,5 +1,9 @@
 # Review Items 1-11
 
+Historical release notes. The name-disambiguation behavior in items 4, 9 and
+10 was later removed. See [Player Queries](application-hardening.md#player-queries)
+for current behavior.
+
 ## Implemented
 
 1. Historical cold fetches validate indexed/fresh rosters, every required round,

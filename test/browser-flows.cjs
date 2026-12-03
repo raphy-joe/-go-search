@@ -33,7 +33,6 @@ const day = new Date().toISOString().slice(0,10);
 const hit = (id, name, province) => ({type:'hit', event:{event_id:id,title:`${province}围棋段位赛`,date:day,province,
   city:'测试市',organizer:'围棋协会',detail_url:'https://m.yunbisai.com/event/1'},
   player:{name,group:'5段组',groupid:id,participantid:'11',win:4,lose:3,draw:0,org:'棋院',score:8,rank:2}});
-const profile = (id, province) => ({id:`${id}:${id}:11`,label:province,orgs:['棋院'],event_count:1,date_from:day,date_to:day});
 const sse = records => records.map(r => `data: ${JSON.stringify(r)}\n\n`).join('');
 
 async function fixture(t, api) {
@@ -55,7 +54,7 @@ async function fixture(t, api) {
   return {page, context, calls};
 }
 
-async function search(page, name='同名棋手') {
+async function search(page, name='测试棋手') {
   await page.locator('#name').fill(name);
   await page.locator('#province').selectOption('__ALL__');
   await page.locator('#searchBtn').click();
@@ -77,10 +76,10 @@ test('unpublished live data shows its source status without a generic loading fa
   assert.equal(calls.some(url=>url.pathname==='/api/live-prediction'),false);
 });
 
-test('custom dates persist and full promotion history starts a fresh identity-scoped all-history search',async t=>{
+test('custom dates persist and full promotion history starts a fresh all-history search',async t=>{
   const {page,calls}=await fixture(t,(route,url)=>{
     if(url.pathname==='/api/search')return route.fulfill({contentType:'text/event-stream',body:sse([
-      hit('1','甲','四川省'),{type:'identities',profiles:[profile('1','四川省')],memberships:[{key:'1:1:11',identity_id:'1:1:11'}]},
+      hit('1','甲','四川省'),
       {type:'done',searched:1,queued:1}])});
     if(url.pathname==='/api/promotions')return json(route,{items:[]});
     if(url.pathname==='/api/strength')return json(route,{available:false});
@@ -95,7 +94,7 @@ test('custom dates persist and full promotion history starts a fresh identity-sc
   await page.locator('#fullPromotionHistory').click();
   await page.waitForFunction(()=>!document.getElementById('searchBtn').disabled);
   assert.equal(calls.filter(u=>u.pathname==='/api/search').at(-1).searchParams.get('dateFrom'),'0001-01-01');
-  assert.equal(new URL(page.url()).searchParams.get('identity'),'1:1:11','the fresh all-history response resolves this single trajectory');
+  assert.equal(new URL(page.url()).searchParams.get('range'),'all');
 });
 
 test('group navigation clears stale player state and round overrides remain scoped unless explicitly applied to all',async t=>{
@@ -168,34 +167,43 @@ test('live refresh is foreground-only and never starts an unconfirmed province s
   assert.ok(calls.filter(u=>u.pathname==='/api/live-group').length>initial);
 });
 
-test('search separates identities, rejects stale evaluations, and binds actions to result context', async t => {
+test('search displays all name matches, rejects stale evaluations, and binds actions to result context', async t => {
+  let releaseOldStrength;
   const {page,calls} = await fixture(t, async (route,url) => {
     if (url.pathname === '/api/search') return route.fulfill({contentType:'text/event-stream',body:sse([
       hit('1',url.searchParams.get('name'),'四川省'),hit('2',url.searchParams.get('name'),'浙江省'),
-      {type:'identities',profiles:[profile('1','四川省'),profile('2','浙江省')],memberships:[
-        {key:'1:1:11',identity_id:'1:1:11'},{key:'2:2:11',identity_id:'2:2:11'}]},
       {type:'done',searched:2,queued:2},
     ])});
     if (url.pathname === '/api/strength') {
-      const old = url.searchParams.get('identity') === '1:1:11';
-      if (old) await new Promise(resolve => setTimeout(resolve,500));
-      return json(route,{available:true,label:old ? '旧身份估算' : '新身份估算',L:30,confidence:'中',stats:{events:1,rounds:7}}).catch(() => {});
+      const old = url.searchParams.get('name') === '甲';
+      if (old) await new Promise(resolve => { releaseOldStrength = resolve; });
+      return json(route,{available:true,label:old ? '旧棋手估算' : '新棋手估算',L:30,confidence:'中',stats:{events:2,rounds:14}}).catch(() => {});
     }
     if (url.pathname === '/api/promotions') return json(route,{items:[]});
     if (url.pathname === '/api/matches') return json(route,{matches:[{bout:1,opponent:'对手',opponent_id:'12',result:'win',score:2,opp_score:0}]});
     throw new Error(`Unexpected API: ${url}`);
   });
   await page.goto(`${origin}/index.html`);
-  await search(page);
-  assert.equal(await page.locator('.identity-group-heading').count(),2);
-  assert.equal(await page.locator('#strengthCard').count(),0);
-  assert.equal(calls.some(u => u.pathname === '/api/strength'),false);
-  await page.locator('[data-identity="1:1:11"]').click();
-  await page.waitForFunction(() => document.querySelectorAll('#resultsList .result-card').length === 1);
-  await page.locator('[data-identity="2:2:11"]').click();
-  await page.waitForFunction(() => document.getElementById('strengthCard')?.textContent.includes('新身份估算'));
-  await page.waitForTimeout(600);
-  assert.doesNotMatch(await page.locator('#strengthCard').innerText(),/旧身份估算/);
+  const oldRequest = page.waitForRequest(request => request.url().includes('/api/strength?'));
+  await search(page,'甲');
+  await oldRequest;
+  const newPromotion = page.waitForRequest(request => {
+    const url=new URL(request.url());
+    return url.pathname==='/api/promotions' && url.searchParams.get('name')==='乙';
+  });
+  await search(page,'乙');
+  await newPromotion;
+  await page.getByText('新棋手估算',{exact:true}).waitFor();
+  releaseOldStrength?.();
+  assert.doesNotMatch(await page.locator('#strengthCard').innerText(),/旧棋手估算/);
+  assert.equal(await page.locator('#resultsList .result-card').count(),2);
+  assert.equal(await page.locator('#identityNotice').count(),0);
+  for (const endpoint of ['/api/strength','/api/promotions']) {
+    const requests=calls.filter(u=>u.pathname===endpoint && u.searchParams.get('name')==='乙');
+    assert.equal(requests.length,1);
+    assert.equal(requests[0].searchParams.get('province'),'__ALL__');
+    assert.equal(requests[0].searchParams.has('identity'),false);
+  }
   await page.locator('#name').fill('尚未查询的新名字');
   await page.locator('#province').selectOption('四川省');
   await page.locator('.btn-expand').first().click();
@@ -203,17 +211,17 @@ test('search separates identities, rejects stale evaluations, and binds actions 
   await page.evaluate(() => { window.open = url => { window.lastOpened = url; }; });
   await page.locator('.h2h-link').click();
   const opened = new URL(await page.evaluate(() => window.lastOpened), origin);
-  assert.equal(opened.searchParams.get('playerA'),'同名棋手');
+  assert.equal(opened.searchParams.get('playerA'),'乙');
+  assert.equal(opened.searchParams.get('playerB'),'对手');
   assert.equal(opened.searchParams.get('province'),'__ALL__');
-  assert.equal(opened.searchParams.get('identity_a'),'2:2:11');
-  assert.equal(opened.searchParams.get('identity_b'),'2:2:12');
-  await page.locator('[data-identity=""]').click();
-  assert.equal(await page.locator('#strengthCard').count(),0);
+  assert.equal(opened.searchParams.get('dateFrom'),calls.filter(u=>u.pathname==='/api/search').at(-1).searchParams.get('dateFrom'));
+  assert.equal(opened.searchParams.has('identity_a'),false);
+  assert.equal(opened.searchParams.has('identity_b'),false);
   const dir=path.join(root,'work','ui-hardening');fs.mkdirSync(dir,{recursive:true});
   for (const width of [1440,390,320]) {
     await page.setViewportSize({width,height:1000});
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth),true,`search overflow at ${width}`);
-    await page.screenshot({path:path.join(dir,`identities-${width}.png`),fullPage:true});
+    await page.screenshot({path:path.join(dir,`search-${width}.png`),fullPage:true});
   }
 });
 
@@ -221,7 +229,7 @@ test('match failure can retry and stale data is explicitly labelled', async t =>
   let attempts=0;
   const {page}=await fixture(t,(route,url)=>{
     if(url.pathname==='/api/search') return route.fulfill({contentType:'text/event-stream',body:sse([
-      hit('1','测试棋手','四川省'),{type:'identities',profiles:[profile('1','四川省')],memberships:[{key:'1:1:11',identity_id:'1:1:11'}]},
+      hit('1','测试棋手','四川省'),
       {type:'done',searched:1,queued:1}])});
     if(url.pathname==='/api/strength') return json(route,{available:false});
     if(url.pathname==='/api/promotions') return json(route,{items:[]});
@@ -258,7 +266,7 @@ test('head-to-head clear cancels pending work and failed groups are not reported
   assert.equal(await page.getByRole('button',{name:'重试',exact:true}).count(),1);
 });
 
-test('interrupted search keeps individual returned records usable without aggregating identities', async t => {
+test('interrupted search keeps returned records usable without requesting evaluations', async t => {
   const {page}=await fixture(t,(route,url)=>{
     if(url.pathname==='/api/search') return route.fulfill({contentType:'text/event-stream',body:sse([hit('1','测试棋手','四川省')])});
     if(url.pathname==='/api/matches') return json(route,{matches:[{bout:1,opponent:'对手',opponent_id:'12',result:'win'}]});
@@ -271,29 +279,23 @@ test('interrupted search keeps individual returned records usable without aggreg
   await page.locator('.opp-link').waitFor();
 });
 
-test('head-to-head identity confirmation retains query scope and fits mobile screens', async t => {
+test('head-to-head opens old links without asking for confirmation and retains query scope', async t => {
   const {page,calls}=await fixture(t,(route,url)=>{
     if(url.pathname!=='/api/head-to-head') throw new Error(`Unexpected API: ${url}`);
-    if(!url.searchParams.get('identity_a')) return json(route,{identity_required:true,players:{a:'甲',b:'乙'},
-      selected_identities:{a:'',b:'3:3:11'},identities:{a:[profile('1','四川省'),profile('2','浙江省')],b:[profile('3','四川省')]}});
     return json(route,{players:{a:'甲',b:'乙'},summary:{games:0},games:[],checkedGroups:2});
   });
-  await page.goto(`${origin}/head-to-head.html?playerA=甲&playerB=乙&province=__ALL__`);
-  await page.locator('#confirmIdentities').waitFor();
+  await page.goto(`${origin}/head-to-head.html?playerA=甲&playerB=乙&province=四川省&range=custom&dateFrom=2024-01-01&dateTo=2025-12-31&identity_a=1:1:11`);
+  await page.getByText('未查到「甲」与「乙」交手',{exact:false}).waitFor();
   const dir=path.join(root,'work','ui-hardening');fs.mkdirSync(dir,{recursive:true});
   for(const width of [1440,390,320]) {
     await page.setViewportSize({width,height:1000});
     assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true,`head-to-head overflow at ${width}`);
     await page.screenshot({path:path.join(dir,`head-to-head-${width}.png`),fullPage:true});
   }
-  await page.locator('#identity-a').selectOption('2:2:11');
-  await page.locator('#h2hProvince').selectOption('四川省');
-  await page.locator('#confirmIdentities').click();
-  await page.getByText('未查到「甲」与「乙」交手',{exact:false}).waitFor();
-  const request=calls.filter(u=>u.pathname==='/api/head-to-head').at(-1);
-  assert.equal(request.searchParams.get('province'),'__ALL__');
-  assert.equal(request.searchParams.get('identity_a'),'2:2:11');
-  assert.equal(request.searchParams.get('identity_b'),'3:3:11');
+  const requests=calls.filter(u=>u.pathname==='/api/head-to-head');
+  assert.equal(requests.length,1);
+  assert.deepEqual(Object.fromEntries(requests[0].searchParams),
+    {playerA:'甲',playerB:'乙',province:'四川省',dateFrom:'2024-01-01',dateTo:'2025-12-31'});
 });
 
 test('changing reversed dates clears native form errors on both search pages',async t=>{
@@ -386,7 +388,7 @@ test('result filters persist in links and backend strength failures never invoke
   data[1].player.group='4段组';data[2].event.date='2025-01-10';
   const {page,calls}=await fixture(t,(route,url)=>{
     if(url.pathname==='/api/search') return route.fulfill({contentType:'text/event-stream',body:sse([
-      ...data,{type:'identities',profiles:[profile('1','四川省')],memberships:data.map(h=>({key:`${h.event.event_id}:${h.player.groupid}:11`,identity_id:'1:1:11'}))},
+      ...data,
       {type:'done',searched:3,queued:3}])});
     if(url.pathname==='/api/strength') return ++strengthCalls===1 ? json(route,{error:'测试断网'},502)
       : json(route,{available:true,label:'普通5段',L:30,confidence:'中',stats:{events:3,rounds:21},model:{version:'test-model',window_days:180}});

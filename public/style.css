@@ -808,59 +808,6 @@ button:disabled {
   font-size: 24px;
 }
 
-.identity-notice {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 16px;
-  padding: 13px 15px;
-  margin-bottom: 12px;
-  border: 1px solid #e5c98b;
-  border-left: 4px solid var(--amber);
-  border-radius: 8px;
-  background: #fffaf0;
-}
-
-.identity-notice-copy {
-  display: grid;
-  gap: 2px;
-  color: var(--muted);
-  font-size: 12px;
-}
-
-.identity-notice-copy strong {
-  color: var(--text-strong);
-  font-size: 13px;
-}
-
-.identity-notice-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-
-.identity-notice-actions button {
-  min-height: 34px;
-  padding: 4px 9px;
-  border: 1px solid #dcc17f;
-  border-radius: 6px;
-  color: #76530b;
-  background: #fff;
-  cursor: pointer;
-}
-
-.identity-group-heading {
-  margin: 20px 0 10px;
-  font-size: 15px;
-  overflow-wrap: anywhere;
-}
-
-.identity-notice-actions button[aria-pressed="true"] {
-  border-color: var(--primary);
-  color: var(--primary);
-  background: var(--primary-soft);
-}
-
 .strength-card,
 .promotion-card {
   min-width: 0;
@@ -1522,12 +1469,6 @@ button:disabled {
     min-height: 24px;
   }
 
-  .identity-notice {
-    align-items: flex-start;
-    flex-direction: column;
-  }
-
-  .identity-notice-actions button,
   .card-links a,
   .btn-expand,
   .h2h-link {

@@ -145,9 +145,7 @@ body.prediction-view .live-probability-heading { margin-top:16px; }
 .card-meta > *+*::before { content:"·";margin-right:6px;color:var(--muted); }
 .card-scores .group,.card-scores .org { color:var(--muted);background:var(--surface-soft); }
 .strength-card,.promotion-card { border-radius:6px;box-shadow:none; }
-.identity-group-heading { margin:0;padding:10px 14px;background:var(--surface-soft); }
-.identity-notice details { min-width:0; }
-.identity-notice summary,.prediction-settings summary { cursor:pointer; }
+.prediction-settings summary { cursor:pointer; }
 .h2h-summary { display:flex;align-items:center;flex-wrap:wrap;border-radius:0;background:transparent;padding:0; }
 .h2h-summary h2 { width:100%;font-size:20px;color:var(--text-strong);overflow-wrap:anywhere; }
 .h2h-summary h2 span { color:var(--muted);font-size:13px; }

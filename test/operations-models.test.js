@@ -88,20 +88,25 @@ test('cache monitoring measures missing interior rounds rather than only the lat
 });
 
 test('the single strength engine keeps the 180-day boundary and returns its version even with no estimate',async()=>{
-  const vm=require('node:vm');const root=path.resolve(__dirname,'..');const selected=[];
+  const vm=require('node:vm');const root=path.resolve(__dirname,'..');const selected=[],scopes=[];
+  const row=(group_id,min_time)=>({group_id,min_time,participant_id:'1',group_name:'5段组',win:4,lose:3});
+  const rows=[row('boundary','2026-04-01'),row('recent','2026-08-01'),row('too-old','2026-03-31'),row('future','2026-09-29')];
   const sandbox={module:{exports:{}},console,process:{env:{}},require:name=>name==='./db'?{
-    queryParticipants:()=>{throw new Error('Must use the selected identity records');},
+    queryParticipants:async scope=>{scopes.push({...scope});return rows.filter(row=>row.min_time>=scope.dateFrom && row.min_time<=scope.dateTo);},
     queryParticipantsForGroups:async ids=>{selected.push(...ids);return [];},
   }:require(name.startsWith('.')?path.join(root,name):name)};
   vm.runInNewContext(fs.readFileSync(path.join(root,'strength.js'),'utf8'),sandbox);
-  const row=(group_id,min_time)=>({group_id,min_time,participant_id:'1',group_name:'5段组',win:4,lose:3});
-  const result=await sandbox.module.exports.estimatePlayerStrength({name:'test',dateTo:'2026-09-28',identityRows:[
-    row('boundary','2026-04-01'),row('too-old','2026-03-31'),row('future','2026-09-29'),
-  ]});
-  assert.deepEqual([...new Set(selected)],['boundary']);
+  const estimate=sandbox.module.exports.estimatePlayerStrength;
+  const result=await estimate({name:'test',dateTo:'2026-09-28'});
+  assert.deepEqual(scopes[0],{name:'test',province:'',dateFrom:'2026-04-01',dateTo:'2026-09-28 23:59:59'});
+  assert.deepEqual([...new Set(selected)],['recent','boundary']);
   assert.equal(result.model.window_days,180);
   assert.equal(result.model.engine,'server-graph');
   assert.equal(result.model.version,require('../model-versions').strength);
+  selected.length=0;
+  await estimate({name:'test',province:'四川省',dateFrom:'2026-07-01',dateTo:'2026-09-28'});
+  assert.deepEqual(scopes[1],{...scopes[0],province:'四川省',dateFrom:'2026-07-01'});
+  assert.deepEqual([...new Set(selected)],['recent']);
 });
 
 test('online backup is consistent, restore verifies records, existing destinations and tampering fail closed',async t=>{

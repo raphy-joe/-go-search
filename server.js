@@ -18,12 +18,10 @@ const {
   queryUnindexedEvents,
   getIndexCoverage,
   queryParticipants,
-  queryParticipantsForGroups,
   queryHeadToHeadCandidates,
   getGroupMatchCache,
   replaceGroupMatchCache,
   getLivePairingOverrides,
-  getIdentityNotices,
   getOperationalCacheHealth,
   getIndexRetryHealth,
   queryLiveEventCandidates,
@@ -50,7 +48,6 @@ const { fetchEventGroups } = require('./yunbisai-groups');
 const { validatePredictionSnapshot, reconcileLivePlayers, findScoreConflicts, computeCurrentRanking, isResolvedLiveMatch, LIVE_BYE_OPPONENT_ID } = require('./prediction-engine');
 const { runPrediction } = require('./prediction-runner');
 const { securityHeaders, validateQuery, createRequestBudget, requestContext, sendApiError } = require('./api-security');
-const { partitionPlayerRows, selectIdentity, identityChoices, recordKey } = require('./player-identity');
 const modelVersions = require('./model-versions');
 const { rankingRule } = require('./prediction-rules');
 const upstreamResponse = require('./yunbisai-response');
@@ -238,18 +235,12 @@ app.get('/api/search', async (req, res) => {
   let closed = false;
   res.on('close', () => { closed = true; });
   const send = obj => { if (!closed) res.write(`data: ${JSON.stringify(obj)}\n\n`); };
-  const found = new Map();
+  const found = new Set();
   const emitHit = hit => {
-    const row = hitToIdentityRow(hit);
-    const key = recordKey(row);
+    const key = `${hit.event.event_id}:${hit.player.groupid}:${hit.player.participantid}`;
     if (found.has(key)) return;
-    found.set(key, row);
+    found.add(key);
     send(hit);
-  };
-  const emitIdentities = async () => {
-    const profiles = await buildIdentityProfiles([...found.values()]);
-    send({ type: 'identities', profiles: identityChoices(profiles),
-      memberships: profiles.flatMap(p => p.rows.map(r => ({ key: recordKey(r), identity_id: p.id }))) });
   };
 
   try {
@@ -265,7 +256,6 @@ app.get('/api/search', async (req, res) => {
       const backfillStarted = SEARCH_AUTO_BACKFILL
         ? startIndexBackfill({ province: cleanProvince, dateFrom, dateTo })
         : false;
-      await emitIdentities();
       send({
         type: 'done',
         searched: indexedEventCount,
@@ -284,7 +274,6 @@ app.get('/api/search', async (req, res) => {
     const events = await queryUnindexedEvents({ province: cleanProvince, dateFrom, dateTo: queryDateTo });
 
     if (events.length === 0) {
-      await emitIdentities();
       send({
         type: 'done',
         searched: indexedEventCount,
@@ -344,7 +333,6 @@ app.get('/api/search', async (req, res) => {
 
     await Promise.all(Array.from({ length: CONCURRENCY }, worker));
     if (closed) return;
-    await emitIdentities();
     send({
       type: 'done',
       searched,
@@ -362,15 +350,6 @@ app.get('/api/search', async (req, res) => {
 
   res.end();
 });
-
-function hitToIdentityRow(hit) {
-  const { event, player } = hit;
-  return { event_id: event.event_id, title: event.title, min_time: event.date,
-    provincename: event.province, city_name: event.city, cname: event.organizer,
-    group_id: player.groupid, group_name: player.group, participant_id: player.participantid,
-    participant_name: player.name, org: player.org, win: player.win, lose: player.lose,
-    draw: player.draw, score: player.score, rank: player.rank };
-}
 
 app.get('/healthz', async (_req,res)=>{
   try { await initPromise; await readSystemStatus(); res.setHeader('Cache-Control','no-store'); res.json({status:'ok',release:process.env.APP_RELEASE || null,uptime_seconds:Math.floor(process.uptime()),models:modelVersions}); }
@@ -394,26 +373,6 @@ app.get('/api/ops/status', requireAdmin, async (_req,res)=>{
     res.json({checked_at:Date.now(),coverage,cache,requests,upstream,index_retries,tasks,alerts,models:modelVersions});
   } catch(error) { sendApiError(res,error); }
 });
-
-async function buildIdentityProfiles(rows) {
-  const notices = await getIdentityNotices(rows.map(r => r.event_id));
-  return partitionPlayerRows(rows, notices);
-}
-
-async function loadIdentity({ name, province, dateFrom, dateTo, identity }) {
-  const end = String(dateTo || formatDateOffset(0)).slice(0,10);
-  const start = dateFrom || `${Number(end.slice(0,4))-2}${end.slice(4)}`;
-  const rows = await queryParticipants({ name, province, dateFrom: start, dateTo: `${end} 23:59:59` });
-  const profiles = await buildIdentityProfiles(rows);
-  return { profiles, selected: selectIdentity(profiles, identity) };
-}
-
-function requireSelectedIdentity(state) {
-  if (state.profiles.length > 1 && !state.selected) {
-    throw Object.assign(new Error('存在未确认的同名参赛轨迹，请先选择棋手'), { code: 'IDENTITY_REQUIRED', status: 409 });
-  }
-  return state.selected?.rows || [];
-}
 
 // ── 搜索单个赛事 ──────────────────────────────────────────────────────────────
 function indexedRowToHit(row) {
@@ -712,7 +671,7 @@ app.get('/api/head-to-head', async (req, res) => {
   const playerA = String(req.query.playerA || '').trim();
   const playerB = String(req.query.playerB || '').trim();
   if (!playerA || !playerB) return res.status(400).json({ error: 'missing players' });
-  if (playerA === playerB) return res.status(400).json({ error: '请输入两位不同棋手' });
+  if (playerA === playerB) return res.status(400).json({ error: '请输入两个不同的姓名' });
 
   const province = req.query.province === '__ALL__' ? '' : String(req.query.province || '');
   const dateFrom = req.query.dateFrom || '0000-01-01';
@@ -723,38 +682,36 @@ app.get('/api/head-to-head', async (req, res) => {
   try {
     const coverage = await getIndexCoverage({ province, dateFrom, dateTo });
     const unindexedEvents = Number(coverage.unindexedEventCount) || 0;
-    const a = await loadIdentity({ name: playerA, province, dateFrom, dateTo, identity: req.query.identity_a });
-    const b = await loadIdentity({ name: playerB, province, dateFrom, dateTo, identity: req.query.identity_b });
-    const identities = { a: identityChoices(a.profiles), b: identityChoices(b.profiles) };
-    if (a.profiles.length && b.profiles.length && ((a.profiles.length > 1 && !a.selected) || (b.profiles.length > 1 && !b.selected))) {
-      return res.json({ identity_required: true, identities, selected_identities: { a:a.selected?.id || '', b:b.selected?.id || '' },
-        players: { a:playerA, b:playerB }, games:[], summary:{ games:0,win:0,lose:0,draw:0,winRate:0 } });
+    const candidates = await queryHeadToHeadCandidates({ playerA, playerB, province, dateFrom, dateTo, limit });
+    const groups = new Map();
+    for (const candidate of candidates) {
+      const id = String(candidate.group_id);
+      if (!groups.has(id)) groups.set(id, { rounds: 0, candidates: [] });
+      const group = groups.get(id);
+      group.rounds = Math.max(group.rounds, Number(candidate.player_a_rounds) || 0, Number(candidate.player_b_rounds) || 0);
+      group.candidates.push(candidate);
     }
-    const aKeys = new Set((a.selected?.rows || []).map(recordKey));
-    const bKeys = new Set((b.selected?.rows || []).map(recordKey));
-    const allCandidates = await queryHeadToHeadCandidates({ playerA, playerB, province, dateFrom, dateTo, limit });
-    const candidates = allCandidates.filter(c => aKeys.has(`${c.event_id}:${c.group_id}:${c.player_a_id}`)
-      && bKeys.has(`${c.event_id}:${c.group_id}:${c.player_b_id}`));
     const games = [];
     let checkedGroups = 0;
     let failedGroups = 0;
     let pendingGroups = 0;
     let staleGroups = 0;
 
-    for (const c of candidates) {
+    for (const [groupId, group] of groups) {
       if (req.workSignal?.aborted) return;
-      const rounds = Math.max(parseInt(c.player_a_rounds) || 0, parseInt(c.player_b_rounds) || 0);
+      const { rounds } = group;
       if (!rounds) { pendingGroups++; continue; }
       checkedGroups++;
       try {
-        const rows = await getOrFetchGroupMatches(c.group_id, rounds);
+        const rows = await getOrFetchGroupMatches(groupId, rounds);
         if (rows.cacheInfo?.stale) staleGroups++;
         if (!isCompleteMatchCache(rows, rounds)) pendingGroups++;
-        const playerGames = findHeadToHeadGames(rows, c.player_a_id, c.player_b_id, c);
-        games.push(...playerGames);
+        for (const c of group.candidates) {
+          games.push(...findHeadToHeadGames(rows, c.player_a_id, c.player_b_id, c));
+        }
       } catch (err) {
         failedGroups++;
-        console.warn(`[H2H] group ${c.group_id} failed: ${err.message}`);
+        console.warn(`[H2H] group ${groupId} failed: ${err.message}`);
       }
     }
 
@@ -771,16 +728,14 @@ app.get('/api/head-to-head', async (req, res) => {
 
     res.json({
       players: { a: playerA, b: playerB },
-      identities,
-      selected_identities: { a:a.selected?.id || '', b:b.selected?.id || '' },
       scope: { province: province || '__ALL__', dateFrom, dateTo },
       summary,
       candidates: candidates.length,
       checkedGroups,
       failedGroups,
       unindexedEvents, pendingGroups, staleGroups,
-      partial: Boolean(unindexedEvents || failedGroups || pendingGroups || staleGroups || allCandidates.length >= limit),
-      truncated: allCandidates.length >= limit,
+      partial: Boolean(unindexedEvents || failedGroups || pendingGroups || staleGroups || candidates.length >= limit),
+      truncated: candidates.length >= limit,
       games,
     });
   } catch (err) {
@@ -796,13 +751,12 @@ app.get('/api/strength', async (req, res) => {
   const dateTo = req.query.dateTo || undefined;
 
   try {
-    const identityState = await loadIdentity({ name, province, dateFrom: req.query.dateFrom, dateTo, identity: req.query.identity });
     const result = await estimatePlayerStrength({
       name,
       province,
+      dateFrom: req.query.dateFrom,
       dateTo,
       getOrFetchGroupMatches,
-      identityRows: requireSelectedIdentity(identityState),
     });
     res.json(result);
   } catch (err) {
@@ -821,9 +775,7 @@ app.get('/api/promotions', async (req, res) => {
   const dateTo = /^\d{4}-\d{2}-\d{2}$/.test(rawDateTo) ? `${rawDateTo} 23:59:59` : rawDateTo;
 
   try {
-    const identityState = await loadIdentity({ name, province, dateFrom, dateTo, identity: req.query.identity });
-    const result = await estimatePromotionHistory({ name, province, dateFrom, dateTo,
-      identityRows: requireSelectedIdentity(identityState), allowExternalEvidence: identityState.profiles.length <= 1 });
+    const result = await estimatePromotionHistory({ name, province, dateFrom, dateTo });
     res.json(result);
   } catch (err) {
     console.warn(`[Promotions] ${name} failed: ${err.message}`);
@@ -1459,10 +1411,8 @@ async function predictPlayerRank(options) {
   if(options.winModel==='indexed-performance' && typeof queryPredictionHistory==='function') {
     const context=await getGroupResultContext(options.groupId);
     if(context?.min_time) {
-      const anchors=await queryParticipantsForGroups([options.groupId]);
       const history=await queryPredictionHistory({names:snapshot.players.map(p=>p.name),eventDate:context.min_time,eventId:context.event_id});
-      const notices=await getIdentityNotices(history.map(row=>row.event_id));
-      priors=buildHistoricalPriors({players:snapshot.players,anchors,history,notices,eventDate:context.min_time,eventId:context.event_id});
+      priors=buildHistoricalPriors({players:snapshot.players,history,eventDate:context.min_time,eventId:context.event_id});
     }
   }
   return runPrediction({ ...options, snapshot,priors }, { signal: requestContext.getStore() });

@@ -43,9 +43,8 @@ async function backtest(file,{groupLimit=5,playersPerGroup=5,simulations=1000,ru
     const results=[],skipped=[];
     for(const group of groups) {
       if(new Set(results.map(r=>r.group_id)).size>=groupLimit) break;
-      const anchors=await all(db,`SELECT p.*,e.min_time,e.title,e.provincename,e.city_name,e.cname FROM go_participant_index p
-        JOIN events e ON e.event_id=p.event_id WHERE p.group_id=?`,[group.group_id]);
-      const players=anchors.map(p=>({
+      const entrants=await all(db,'SELECT * FROM go_participant_index WHERE group_id=?',[group.group_id]);
+      const players=entrants.map(p=>({
         id:p.participant_id,name:p.participant_name,short_no:p.short_no,score:Number(p.score),win:p.win,lose:p.lose,draw:p.draw,cloud_rank:p.rank}));
       const rows=await all(db,'SELECT * FROM group_match_cache WHERE group_id=? ORDER BY bout,p1_id',[group.group_id]);
       let snapshot;
@@ -59,7 +58,7 @@ async function backtest(file,{groupLimit=5,playersPerGroup=5,simulations=1000,ru
           AND date(e.min_time)<date(?) AND date(e.min_time)>=date(?,'-180 days') AND p.event_id<>?`,
           [...batch,group.min_time,group.min_time,group.event_id]));
       }
-      const priors=buildHistoricalPriors({players:snapshot.players,anchors,history,eventDate:group.min_time,eventId:group.event_id});
+      const priors=buildHistoricalPriors({players:snapshot.players,history,eventDate:group.min_time,eventId:group.event_id});
       const ordered=[...players].sort((a,b)=>a.cloud_rank-b.cloud_rank || a.id.localeCompare(b.id));
       const sample=ordered.length<=playersPerGroup ? ordered : Array.from({length:playersPerGroup},(_,i)=>ordered[Math.round(i*(ordered.length-1)/(playersPerGroup-1))]);
       const reproduced=computeCurrentRanking(players,rows,snapshot.matchData.totalRounds,rule);
