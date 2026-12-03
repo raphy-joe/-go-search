@@ -12,6 +12,7 @@ const fs      = require('fs');
 const { sportSql } = require('./sport-filter');
 const { assessYunMatches } = require('./result-quality');
 const { isPlayedMatch } = require('./match-results');
+const { validateRoundProvenance } = require('./match-integrity');
 
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
 if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -197,7 +198,13 @@ const initPromise = new Promise((res, rej) =>
       updated_at INTEGER NOT NULL
     );
   `, err => err ? rej(err) : res())
-).then(ensureEventEndColumn).then(ensureParticipantRankColumn).then(ensureIndexStatusColumns).then(ensureGoViews);
+).then(ensureEventEndColumn).then(ensureParticipantRankColumn).then(ensureIndexStatusColumns).then(ensureMatchProvenance).then(ensureGoViews);
+
+async function ensureMatchProvenance() {
+  const columns = new Set((await all('PRAGMA table_info(group_match_cache)')).map(column => column.name));
+  if (!columns.has('source_match_id')) await run("ALTER TABLE group_match_cache ADD COLUMN source_match_id TEXT NOT NULL DEFAULT ''");
+  if (!columns.has('source_round')) await run('ALTER TABLE group_match_cache ADD COLUMN source_round INTEGER NOT NULL DEFAULT 0');
+}
 
 async function ensureEventEndColumn() {
   const columns = await all('PRAGMA table_info(events)');
@@ -536,7 +543,7 @@ async function queryPromotionCandidates({ name, province = '', dateFrom, dateTo 
 
   return all(
     `SELECT
-       e.event_id, e.title, e.min_time, e.provincename, e.city_name, e.cname,
+       e.event_id, e.title, e.min_time, e.max_time, e.provincename, e.city_name, e.cname,
        p.group_id, p.group_name, p.participant_id, p.participant_name,
        p.org, p.win, p.lose, p.draw, p.score, p.rank,
        eg.pnumber AS group_size,
@@ -636,8 +643,8 @@ async function replaceGroupMatchCache({ group_id, rounds, rows, last_error = '',
     await initPromise;
     const sql = `
       INSERT OR REPLACE INTO group_match_cache
-        (group_id, bout, p1_id, p2_id, p1_name, p2_name, p1_org, p2_org, p1_result, p2_result, p1_score, p2_score, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        (group_id, bout, p1_id, p2_id, p1_name, p2_name, p1_org, p2_org, p1_result, p2_result, p1_score, p2_score, updated_at, source_match_id, source_round)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `;
     await run('BEGIN IMMEDIATE');
     try {
@@ -660,7 +667,11 @@ async function replaceGroupMatchCache({ group_id, rounds, rows, last_error = '',
           const incoming = incomingByGame.get(key(row));
           return incoming && isPlayedMatch(row) && !isPlayedMatch(incoming);
         });
+        let previousTrusted = true;
         if (fewerRounds || fewerGames || lostResults) {
+          try { validateRoundProvenance(previous); } catch (_) { previousTrusted = false; }
+        }
+        if (previousTrusted && (fewerRounds || fewerGames || lostResults)) {
           await run('COMMIT');
           return false;
         }
@@ -673,7 +684,7 @@ async function replaceGroupMatchCache({ group_id, rounds, rows, last_error = '',
           r.p1_name || '', r.p2_name || '', r.p1_org || '', r.p2_org || '',
           String(r.p1_result ?? ''), String(r.p2_result ?? ''),
           parseFloat(r.p1_score) || 0, parseFloat(r.p2_score) || 0,
-          updated_at,
+          updated_at, String(r.source_match_id || ''), Number(r.source_round) || 0,
         ]);
       }
       await run(

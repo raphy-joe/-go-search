@@ -54,7 +54,7 @@ const { partitionPlayerRows, selectIdentity, identityChoices, recordKey } = requ
 const modelVersions = require('./model-versions');
 const { rankingRule } = require('./prediction-rules');
 const upstreamResponse = require('./yunbisai-response');
-const { validateMatchHistory } = require('./match-integrity');
+const { validateMatchHistory, validateRoundProvenance } = require('./match-integrity');
 const { createSharedTasks } = require('./shared-work');
 const { buildHistoricalPriors } = require('./prediction-model');
 const { createPublishedResultsClient, validateRoster, mergePublishedMatches } = require('./yunbisai-results');
@@ -721,6 +721,8 @@ app.get('/api/head-to-head', async (req, res) => {
   const limit = Math.min(parseInt(req.query.limit) || 300, 600);
 
   try {
+    const coverage = await getIndexCoverage({ province, dateFrom, dateTo });
+    const unindexedEvents = Number(coverage.unindexedEventCount) || 0;
     const a = await loadIdentity({ name: playerA, province, dateFrom, dateTo, identity: req.query.identity_a });
     const b = await loadIdentity({ name: playerB, province, dateFrom, dateTo, identity: req.query.identity_b });
     const identities = { a: identityChoices(a.profiles), b: identityChoices(b.profiles) };
@@ -736,14 +738,18 @@ app.get('/api/head-to-head', async (req, res) => {
     const games = [];
     let checkedGroups = 0;
     let failedGroups = 0;
+    let pendingGroups = 0;
+    let staleGroups = 0;
 
     for (const c of candidates) {
       if (req.workSignal?.aborted) return;
       const rounds = Math.max(parseInt(c.player_a_rounds) || 0, parseInt(c.player_b_rounds) || 0);
-      if (!rounds) continue;
+      if (!rounds) { pendingGroups++; continue; }
       checkedGroups++;
       try {
         const rows = await getOrFetchGroupMatches(c.group_id, rounds);
+        if (rows.cacheInfo?.stale) staleGroups++;
+        if (!isCompleteMatchCache(rows, rounds)) pendingGroups++;
         const playerGames = findHeadToHeadGames(rows, c.player_a_id, c.player_b_id, c);
         games.push(...playerGames);
       } catch (err) {
@@ -772,7 +778,8 @@ app.get('/api/head-to-head', async (req, res) => {
       candidates: candidates.length,
       checkedGroups,
       failedGroups,
-      partial: failedGroups > 0 || allCandidates.length >= limit,
+      unindexedEvents, pendingGroups, staleGroups,
+      partial: Boolean(unindexedEvents || failedGroups || pendingGroups || staleGroups || allCandidates.length >= limit),
       truncated: allCandidates.length >= limit,
       games,
     });
@@ -858,12 +865,14 @@ async function getOrFetchGroupMatches(groupId, rounds) {
   const cachedRows = normalizeCachedRows(cached.rows);
   const indexedRoster = typeof getGroupRoster==='function' ? await getGroupRoster(groupId) : [];
   const savedReport = typeof getPublishedGroupResult === 'function' ? await getPublishedGroupResult(groupId) : null;
-  rounds = Math.max(parseInt(rounds) || 1, parseInt(cached.status?.rounds) || 0,
+  let provenanceOk = true;
+  try { validateRoundProvenance(cachedRows); } catch (_) { provenanceOk = false; }
+  rounds = Math.max(parseInt(rounds) || 1, provenanceOk ? parseInt(cached.status?.rounds) || 0 : 0,
     savedReport?.rounds || 0,
     ...indexedRoster.map(p=>Number(p.win || 0)+Number(p.lose || 0)+Number(p.draw || 0)),
-    ...cachedRows.map(row => row.bout));
+    ...(provenanceOk ? cachedRows.map(row => row.bout) : []));
   if (rounds > 30) throw new Error('INVALID_CACHED_ROUND_COUNT');
-  let cacheCovered=hasAllMatchRounds(cachedRows,rounds);
+  let cacheCovered=provenanceOk && hasAllMatchRounds(cachedRows,rounds);
   if(cacheCovered && indexedRoster.length) {
     try {validateMatchHistory(cachedRows,indexedRoster,rounds);} catch (_) {cacheCovered=false;}
   }
@@ -881,7 +890,7 @@ async function getOrFetchGroupMatches(groupId, rounds) {
   const key = `${String(groupId)}:${Math.max(parseInt(rounds) || 0, 1)}`;
   try {
     return await groupMatchFetches.run(key, async () => {
-      const rows = mergePublishedMatches(cachedRows, await fetchGroupMatches(groupId, rounds, indexedRoster));
+      const rows = mergePublishedMatches(provenanceOk ? cachedRows : [], await fetchGroupMatches(groupId, rounds, indexedRoster));
       if (!hasAllMatchRounds(rows, rounds)) throw new Error('INCOMPLETE_MATCH_RESPONSE');
       const storedRounds = Math.max(rounds, ...rows.map(row => row.bout));
       const stored = await replaceGroupMatchCache({ group_id: groupId, rounds: storedRounds, rows, preserveCoverage: true });
@@ -892,6 +901,7 @@ async function getOrFetchGroupMatches(groupId, rounds) {
         effectiveRows = normalizeCachedRows(latest.rows);
         const required = Math.max(rounds, parseInt(latest.status?.rounds) || 0);
         if (!hasAllMatchRounds(effectiveRows, required)) throw new Error('INCOMPLETE_MATCH_CACHE');
+        validateRoundProvenance(effectiveRows);
         if(indexedRoster.length) validateMatchHistory(effectiveRows,indexedRoster,required);
         cacheInfo = { stale: true, updated_at: latest.status?.updated_at || null };
         console.warn(`[Matches] retained fuller cache for group ${groupId}`);
@@ -938,10 +948,14 @@ async function getLiveGroupSnapshot(groupId, requestedTotalRounds = 0) {
       matchData.consistencyRefetched=true;
       matchData.scoreConflict=findScoreConflicts(players,matchData.rows).length>0;
     }
-    const final = await publishedResults(groupId, { fetchText: fetchTextWithRetry, players, eventId: matchData.eventId });
+    const context = typeof getGroupResultContext === 'function' ? await getGroupResultContext(groupId) : null;
+    const final = await publishedResults(groupId, { fetchText: fetchTextWithRetry, players, eventId: matchData.eventId, endedAt: context?.max_time });
     const report = final.report;
-    const minimumRounds = Math.max(matchData.completedRounds || 0, matchData.knownPairingRounds || 0,
-      matchData.totalRounds || 0);
+    const lastSettled = Math.max(0, ...matchData.rows.filter(isResolvedLiveMatch).map(row => row.bout));
+    const ended = Boolean(report?.ended_at || report?.verified_final);
+    const minimumRounds = ended ? lastSettled : Math.max(lastSettled,matchData.totalRounds,matchData.knownPairingRounds);
+    const reportWarning = ended && report.rounds < lastSettled
+      ? '正式成绩轮次与已核实赛果或赛制冲突，暂不能预测' : '';
     if (report && report.rounds >= minimumRounds) {
       validateRoster(report, players);
       const snapshot = { players: report.players, matchData: { ...matchData,
@@ -955,14 +969,15 @@ async function getLiveGroupSnapshot(groupId, requestedTotalRounds = 0) {
       }
       return snapshot;
     }
-    const snapshot = { players, matchData: { ...matchData, resultWarning: final.warning }, snapshotAt: Date.now() };
+    const snapshot = { players, matchData: { ...matchData, reportConflict: Boolean(reportWarning),
+      resultWarning: [reportWarning,final.warning].filter(Boolean).join('；') }, snapshotAt: Date.now() };
     try {
       validatePredictionSnapshot(snapshot);
       snapshot.validated = true;
       liveRoundCache.confirm(groupId, matchData.completedRounds);
     } catch (error) {
       liveRoundCache.invalidate(groupId);
-      if (cached?.value?.validated && !matchData.scoreConflict) throw error;
+      if (cached?.value?.validated && !matchData.scoreConflict && !reportWarning) throw error;
     }
     const resultKey = crypto.createHash('sha256').update(JSON.stringify(matchData.rows.filter(isResolvedLiveMatch))).digest('hex');
     const previous = liveResultChanges.get(String(groupId));
@@ -1019,6 +1034,8 @@ function normalizeCachedRows(rows) {
     p2_result: String(r.p2_result ?? ''),
     p1_score: parseFloat(r.p1_score) || 0,
     p2_score: parseFloat(r.p2_score) || 0,
+    source_match_id: String(r.source_match_id || ''),
+    source_round: Number(r.source_round) || 0,
   }));
 }
 
@@ -1027,8 +1044,8 @@ async function fetchGroupMatches(groupId, rounds, indexedRoster = []) {
   const final = await publishedResults(groupId, { fetchText: fetchTextWithRetry, eventId: context?.event_id,
     endedAt: context?.max_time });
   if (final.report && final.report.rounds >= rounds) {
-    if(indexedRoster.length) validateMatchHistory(final.report.rows,indexedRoster,rounds);
-    return final.report.rows;
+    validateMatchHistory(final.report.rows,final.report.players,final.report.rounds,{published:true});
+    return final.report.rows.map(row => ({...row,source_round:row.bout}));
   }
   const roster=await fetchGroupParticipantsLive(groupId);
   const ids=new Set(roster.map(p=>p.id));
@@ -1050,7 +1067,12 @@ async function fetchGroupMatches(groupId, rounds, indexedRoster = []) {
           timeout: 8000,
         }, 1);
         const data = parseJsonp(text);
-        rows = upstreamResponse.matchRound(data, groupId).rows;
+        const sheet = upstreamResponse.matchRound(data, groupId);
+        rows = sheet.rows.map(row => {
+          const raw = row.bout ?? sheet.bout;
+          if (raw != null && raw !== '' && Number(raw) !== bout) throw new Error('SOURCE_ROUND_MISMATCH');
+          return { ...row, source_round: Number(raw) || 0 };
+        });
         if (!rows.length) {
           throw new Error(`INCOMPLETE_MATCH_ROUND group=${groupId} bout=${bout}`);
         }
@@ -1076,11 +1098,13 @@ async function fetchGroupMatches(groupId, rounds, indexedRoster = []) {
         p2_result: String(row.p2_result ?? ''),
         p1_score: parseFloat(row.p1_score) || 0,
         p2_score: parseFloat(row.p2_score) || 0,
+        source_match_id: Number(row.againstplanid) === 0 ? '' : String(row.againstplanid || ''),
+        source_round: row.source_round,
       });
     }
   });
   allRows.sort((a, b) => a.bout - b.bout);
-  validateMatchHistory(allRows,roster,rounds);
+  validateMatchHistory(allRows,roster,rounds,{checkResults:true});
   return allRows;
 }
 

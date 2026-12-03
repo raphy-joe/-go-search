@@ -53,7 +53,7 @@ test('provincial rules record source, dates and minimum field/round requirements
   assert.equal(genericAssociationRule({...row,title:'河北省围棋公益赛'},level),null);
   assert.equal(decidePromotion({row,rule,level,stats:{rank:1,groupSize:19}}).promoted,false);
   assert.equal(decidePromotion({row,rule,level,stats:{rank:1,groupSize:33}}).promoted,false);
-  assert.equal(decidePromotion({row:{...row,win:9},rule,level,stats:{rank:1,groupSize:33}}).promoted,true);
+  assert.equal(decidePromotion({row:{...row,win:9},rule,level,stats:{rank:1,groupSize:33,completed:true,totalRounds:9}}).promoted,true);
 });
 
 test('bounded operational telemetry omits personal queries and detects data/latency failures',()=>{

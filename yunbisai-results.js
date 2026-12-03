@@ -196,6 +196,8 @@ function createPublishedResultsClient({ getCached, saveCached, ttlMs = 60000 } =
         const entry = entries[0];
         if (!previous || String(entry.createtime || '') > previous.published_at
           || (String(entry.createtime || '') === previous.published_at && Number(entry.id) >= Number(previous.report_id))) {
+          const verified = previous?.verified_final && previous.report_id === String(entry.id)
+            && previous.published_at === String(entry.createtime || '');
           report = parsePublishedResults(parseResponse(await fetchText(`${BASE}group/results/${entry.id}`, options, 0)), groupId, entry);
           if (report.unscored_games || endedAt) {
             let end = endedAt;
@@ -213,6 +215,7 @@ function createPublishedResultsClient({ getCached, saveCached, ttlMs = 60000 } =
           }
           validateRoster(report, players);
           if (previous && report.rounds < previous.rounds) throw invalid('PUBLISHED_RESULT_ROUND_REGRESSION');
+          if (verified && previous.rounds === report.rounds) report.verified_final = true;
           if (typeof saveCached === 'function' && await saveCached(report) === false && typeof getCached === 'function') {
             report = await getCached(groupId);
             validateRoster(report, players);

@@ -6,8 +6,9 @@ const path = require('node:path');
 const vm = require('node:vm');
 const sqlite3 = require('sqlite3');
 const { isPlayedMatch } = require('../match-results');
+const { validateRoundProvenance } = require('../match-integrity');
 
-const row = bout => ({ bout, p1_id: '1', p2_id: '2', p1_result: '1', p2_result: '2', p1_score: 2, p2_score: 0 });
+const row = bout => ({ bout, source_round:bout, p1_id: '1', p2_id: '2', p1_result: '1', p2_result: '2', p1_score: 2, p2_score: 0 });
 async function fixture(t) {
   const db = new sqlite3.Database(':memory:');
   t.after(() => new Promise(resolve => db.close(resolve)));
@@ -16,13 +17,13 @@ async function fixture(t) {
   const get = async (sql, params) => (await all(sql, params))[0];
   await run(`CREATE TABLE group_match_cache (group_id TEXT,bout INTEGER,p1_id TEXT,p2_id TEXT,
     p1_name TEXT,p2_name TEXT,p1_org TEXT,p2_org TEXT,p1_result TEXT,p2_result TEXT,
-    p1_score REAL,p2_score REAL,updated_at INTEGER,PRIMARY KEY(group_id,bout,p1_id,p2_id))`);
+    p1_score REAL,p2_score REAL,updated_at INTEGER,source_match_id TEXT,source_round INTEGER,PRIMARY KEY(group_id,bout,p1_id,p2_id))`);
   await run('CREATE TABLE group_match_cache_status (group_id TEXT PRIMARY KEY,rounds INTEGER,updated_at INTEGER,last_error TEXT)');
   let lock = Promise.resolve();
   const withWriteLock = fn => { const next = lock.then(fn, fn); lock = next.catch(() => {}); return next; };
   const source = fs.readFileSync(path.join(__dirname, '../db.js'), 'utf8');
   const code = source.slice(source.indexOf('async function replaceGroupMatchCache('), source.indexOf('async function upsertIndexedEvent('));
-  const context = { run, all, get, withWriteLock, initPromise: Promise.resolve(), isPlayedMatch, Date, Map };
+  const context = { run, all, get, withWriteLock, initPromise: Promise.resolve(), isPlayedMatch, validateRoundProvenance, Date, Map };
   vm.runInNewContext(code, context);
   return { write: input => context.replaceGroupMatchCache({ group_id: '8', preserveCoverage: true, ...input }),
     rows: () => all('SELECT * FROM group_match_cache ORDER BY bout'), status: () => get('SELECT * FROM group_match_cache_status') };

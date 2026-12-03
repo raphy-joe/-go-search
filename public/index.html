@@ -12,7 +12,7 @@
   <div class="app-shell">
     <aside class="app-sidebar">
       <a href="index.html" class="brand" aria-label="Go-Search 首页">
-        <span class="brand-mark" aria-hidden="true">弈</span>
+        <img class="brand-mark" src="icons/go-mark.svg" alt="" width="34" height="34">
         <span class="brand-text">Go-Search<small>围棋赛事数据</small></span>
       </a>
 
@@ -84,12 +84,13 @@
               <option value="天津市">天津市</option>
             </select>
           </div>
+          <div class="form-group query-range"><label for="queryRange">时间范围</label><select id="queryRange" data-query-range><option value="recent">近两年</option><option value="all">全部历史</option><option value="custom">自定义日期</option></select></div>
           <div class="form-actions search-actions">
             <button type="submit" id="searchBtn" class="btn-primary">查询</button>
             <button type="button" id="stopBtn" class="btn-stop" style="display:none">停止</button>
           </div>
         </div>
-        <div class="query-range"><label for="queryRange">时间范围</label><select id="queryRange" data-query-range><option value="recent">近两年</option><option value="all">全部历史</option><option value="custom">自定义日期</option></select><input type="date" data-date-from aria-label="开始日期" hidden><input type="date" data-date-to aria-label="结束日期" hidden></div>
+        <div class="custom-dates"><input type="date" data-date-from aria-label="开始日期" hidden><input type="date" data-date-to aria-label="结束日期" hidden></div>
       </form>
 
       <section id="progressSection" style="display:none" class="progress-section" aria-live="polite">

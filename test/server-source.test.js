@@ -124,7 +124,7 @@ test('ambiguous identity cannot reach strength or promotion aggregation; explici
   const seen=[];
   const {routes}=loadServer({
     './db':{initPromise:new Promise(()=>{}),queryParticipants:async({name})=>name==='Alpha'?rows:[{...rows[0],participant_name:name}],
-      getIdentityNotices:async()=>new Map(),queryHeadToHeadCandidates:async()=>[]},
+      getIdentityNotices:async()=>new Map(),queryHeadToHeadCandidates:async()=>[],getIndexCoverage:async()=>({unindexedEventCount:2})},
     './strength':{estimatePlayerStrength:async options=>{seen.push(options);return {available:false};}},
     './promotions':{estimatePromotionHistory:async options=>{seen.push(options);return {items:[]};}},
   });
@@ -138,6 +138,11 @@ test('ambiguous identity cannot reach strength or promotion aggregation; explici
   }
   const res=response();await routes.get('/api/head-to-head')({query:{playerA:'Alpha',playerB:'Beta'}},res);
   assert.equal(res.body.identity_required,true);assert.equal(res.body.identities.a.length,2);
+  const selected=response();
+  await routes.get('/api/head-to-head')({query:{playerA:'Alpha',playerB:'Beta',identity_a:'1:1:1~2:2:1'}},selected);
+  assert.equal(selected.body.selected_identities.a,'1:1:1~2:2:1');
+  assert.equal(selected.body.unindexedEvents,2);
+  assert.equal(selected.body.partial,true);
 });
 
 test('administrator background tasks outlive the initiating request context', async () => {
@@ -201,7 +206,8 @@ test('published final results reconcile a stale live feed and disable further pr
   const {parsePublishedResults}=require('../yunbisai-results');
   const report=parsePublishedResults(publishedFixture(),'8',entry);
   const {routes}=loadServer({
-    './db':{initPromise:new Promise(()=>{}),getLivePairingOverrides:async()=>[]},
+    './db':{initPromise:new Promise(()=>{}),getLivePairingOverrides:async()=>[],
+      getGroupResultContext:async()=>({event_id:'1',max_time:'2026-10-07 20:00:00'})},
     'node-fetch':async url=>{
       const u=new URL(url);let body;
       if(u.pathname==='/api/competition/results/group/8') body={error:0,datArr:[entry]};
@@ -218,7 +224,7 @@ test('published final results reconcile a stale live feed and disable further pr
           p1id:row.p1_id,p2id:row.p2_id==='__live_bye__'?'0':row.p2_id,p1:row.p1_name,p2:row.p2_name,
           p1_result:bout===3?'0':row.p1_result,p2_result:bout===3?'0':row.p2_result,
           p1_score:bout===3?0:row.p1_score,p2_score:bout===3?0:row.p2_score}));
-        body={error:0,datArr:{eventid:'1',total_bout:'3',lastbout:3,rows}};
+        body={error:0,datArr:{eventid:'1',total_bout:'5',lastbout:3,rows}};
       } else throw new Error('Unexpected request '+u.pathname);
       return {ok:true,text:async()=>JSON.stringify(body)};
     },

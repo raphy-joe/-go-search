@@ -6,6 +6,10 @@ const SIMILAR_GAP = 1.25;
 const CONFLICT_GAP = 2;
 const recordKey = row => `${row.event_id}:${row.group_id}:${row.participant_id}`;
 const median = values => { const sorted = [...values].sort((a,b) => a-b); return sorted[Math.floor(sorted.length / 2)]; };
+const knownUnit = value => {
+  const normalized = String(value || '').normalize('NFKC').replace(/\s+/g,'');
+  return /^(个人|--|无|无机构|未填写)?$/.test(normalized) ? '' : normalized;
+};
 
 function isNationalOpen(row, notices = new Map()) {
   const title = String(row.title || '');
@@ -36,9 +40,8 @@ function contemporaneousConflict(rows, incoming) {
   return rows.some(other => {
     const when = Date.parse(String(other.min_time || '').slice(0,10));
     if (!Number.isFinite(at) || !Number.isFinite(when) || Math.abs(at-when)>45*86400000) return false;
-    const known = value => value && !/^(个人|--|无|无机构)$/.test(value);
-    const differentUnit = known(incoming.org) && known(other.org) && incoming.org !== other.org;
-    const differentCity = known(incoming.city_name) && known(other.city_name) && incoming.city_name !== other.city_name;
+    const differentUnit = knownUnit(incoming.org) && knownUnit(other.org) && knownUnit(incoming.org) !== knownUnit(other.org);
+    const differentCity = incoming.city_name && other.city_name && incoming.city_name !== other.city_name;
     return (differentUnit || differentCity || at===when) && compareStrength(incoming,[other])==='conflict';
   });
 }
@@ -49,8 +52,14 @@ function partitionPlayerRows(input, notices = new Map()) {
   const regions = [];
   for (const row of rows) {
     const region = row.provincename || '地区未注明';
-    let profile = regions.find(p => p.region === region && !sameGroupCollision(p.rows, [row])
+    const unit = knownUnit(row.org);
+    const compatible = regions.filter(p => p.region === region && !sameGroupCollision(p.rows, [row])
       && !contemporaneousConflict(p.rows,row));
+    // A blank unit may use a unique local track, but must not bridge two known units.
+    const anchored = compatible.filter(p => unit && p.rows.some(other => knownUnit(other.org) === unit));
+    let profile = anchored.length === 1 ? anchored[0] : anchored.length === 0
+      && compatible.length === 1 && (!unit || compatible[0].rows.every(other => !knownUnit(other.org)))
+      ? compatible[0] : null;
     if (!profile) { profile = { region, rows: [] }; regions.push(profile); }
     profile.rows.push(row);
   }
@@ -64,7 +73,7 @@ function partitionPlayerRows(input, notices = new Map()) {
   const homeRows = [...primary.rows];
   for (const candidate of regions.slice(1)) {
     const comparisons = candidate.rows.map(row => compareStrength(row, homeRows));
-    if (candidate.rows.every(row => isNationalOpen(row, notices))
+    if (candidate.region !== primary.region && candidate.rows.every(row => isNationalOpen(row, notices))
       && comparisons.every(value => value === 'similar') && !sameGroupCollision(primary.rows, candidate.rows)) {
       primary.rows.push(...candidate.rows);
     } else {
@@ -87,9 +96,18 @@ function partitionPlayerRows(input, notices = new Map()) {
 
 function selectIdentity(profiles, key) {
   if (key) {
-    const profile = profiles.find(p => p.id === key || p.rows.some(row => recordKey(row) === key));
-    if (!profile) throw Object.assign(new Error('这条参赛轨迹已变化，请重新选择棋手'), { code: 'INVALID_IDENTITY', status: 409 });
-    return profile;
+    const keys = String(key).split('~');
+    const reject = message => { throw Object.assign(new Error(message), {code:'INVALID_IDENTITY',status:409}); };
+    if (keys.length > 6) reject('一次最多确认六条参赛轨迹');
+    const chosen = [...new Set(keys.map(anchor => profiles.find(p => p.id === anchor || p.rows.some(row => recordKey(row) === anchor))))];
+    if (chosen.includes(undefined)) reject('这条参赛轨迹已变化，请重新选择棋手');
+    if (chosen.length === 1) return chosen[0];
+    const rows = [];
+    for (const profile of chosen) {
+      if (sameGroupCollision(rows,profile.rows)) reject('同一组内有不同报名编号，不能确认为同一棋手');
+      rows.push(...profile.rows);
+    }
+    return {id:chosen.map(p=>p.id).sort().join('~'),rows};
   }
   return profiles.length === 1 ? profiles[0] : null;
 }

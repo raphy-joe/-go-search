@@ -549,6 +549,7 @@ async function startPrediction(participantId, nextResult = selectedNextResult, o
   predictionController = controller;
   const previousNextResult = selectedNextResult;
   const normalizedResult = normalizeNextResult(nextResult);
+  const minimumRounds = Number(document.getElementById('livePredictionTotalRoundsInput')?.min) || configuredEventRounds || 1;
   selectedNextResult = normalizedResult;
   livePredictionSection.style.display = 'block';
   const preservePanel = Boolean(options.preserve && livePredictionPanel.querySelector('.live-next-opponent'));
@@ -587,7 +588,23 @@ async function startPrediction(participantId, nextResult = selectedNextResult, o
       selectedNextResult = previousNextResult;
       setPredictionBusy(false, `更新失败：${err.message}`);
     } else {
+      const failedGroup = liveGroupSelect.value;
       showMessage(livePredictionPanel, `预测失败：${err.message}`);
+      const settings = document.createElement('details');
+      settings.open = true;
+      settings.innerHTML = `<summary>比赛设置</summary><div class="prediction-rule-bar">${renderTotalRoundsEditor('livePredictionTotalRoundsInput', minimumRounds)}${renderRuleEditor()}</div>`;
+      livePredictionPanel.appendChild(settings);
+      bindRuleEditor();
+      bindTotalRoundsEditor('livePredictionTotalRoundsInput', minimumRounds);
+      const reset = document.createElement('button');
+      reset.type = 'button'; reset.className = 'btn-secondary'; reset.textContent = '恢复默认预测设置';
+      reset.addEventListener('click', () => {
+        selectedWinModel='equal-strength';selectedPairingSystem='swiss';selectedRankingRule='';
+        selectedNextResult='';scenarioBout=0;scenarioOpponent='';predictionSeed='';
+        window.PageView?.update({win_model:'',pairing_system:'',ranking_rule:'',next_result:'',next_bout:'',next_opponent_id:'',seed:''});
+        loadGroup(failedGroup,{predictionOnly:true,autoPredictId:participantId});
+      });
+      livePredictionPanel.appendChild(reset);
       const retry = document.createElement('button');
       retry.type = 'button'; retry.className = 'btn-secondary'; retry.textContent = '重试';
       retry.addEventListener('click', () => startPrediction(participantId, normalizedResult));
@@ -689,6 +706,7 @@ function renderPrediction(data) {
 
   const probabilityTitle = selectedNextResult ? `${resultLabel}后的最终名次模拟概率` : '最终名次模拟概率';
   livePredictionPanel.innerHTML = `
+    <div class="prediction-overview">
     <div class="live-panel-heading live-prediction-heading">
       <div>
         <div class="live-panel-title">${esc(data.player?.name || '')} 的名次预测</div>
@@ -699,16 +717,17 @@ function renderPrediction(data) {
         <button id="recalculatePredictionBtn" type="button" class="icon-button" aria-label="重新计算" title="重新计算"><img src="icons/refresh-cw.svg" alt=""></button>
       </div>
     </div>
-    <details class="prediction-settings"><summary>比赛设置 · ${data.completed_rounds}/${data.total_rounds} 轮 · ${totalRoundsSourceLabel(data.total_rounds_source)} · ${selectedWinModel==='indexed-performance'?'历史表现（未校准）':'等棋力模拟'}</summary><div class="prediction-rule-bar">${renderRuleEditor()}<span class="live-muted">排名规则未核实</span></div></details>
+    ${nextOpponentHtml}
+    </div>
     ${data.scenario_reset?'<div class="live-note" role="status">对阵已变化，已清除旧的胜负设定。</div>':''}
     ${data.data_warning ? `<div class="live-note" role="status">${esc(data.data_warning)}</div>` : ''}
-    ${nextOpponentHtml}
     <div class="live-probability-heading">
       <div class="live-panel-title">${probabilityTitle}</div>
       <div class="live-muted">${data.simulations} 次模拟</div>
     </div>
-    ${data.top_n?.length ? `<div class="prediction-rule-bar"><label class="live-round-editor" for="liveTopN"><span>前</span><input id="liveTopN" class="live-round-input" type="number" inputmode="numeric" min="1" max="${data.top_n.length}" step="1" value="${Math.min(selectedTopN,data.top_n.length)}" aria-label="目标前N名"><span>名</span></label><strong id="liveTopNProbability" role="status" aria-live="polite"></strong></div>` : ''}
+    ${data.top_n?.length ? `<div class="prediction-rule-bar prediction-target"><label class="live-round-editor" for="liveTopN"><span>前</span><input id="liveTopN" class="live-round-input" type="number" inputmode="numeric" min="1" max="${data.top_n.length}" step="1" value="${Math.min(selectedTopN,data.top_n.length)}" aria-label="目标前N名"><span>名</span></label><strong id="liveTopNProbability" role="status" aria-live="polite"></strong></div>` : ''}
     <div class="live-probability-list">${rows}</div>
+    <details class="prediction-settings"><summary>比赛设置 · ${data.completed_rounds}/${data.total_rounds} 轮 · ${totalRoundsSourceLabel(data.total_rounds_source)} · ${selectedWinModel==='indexed-performance'?'历史表现（未校准）':'等棋力模拟'}</summary><div class="prediction-rule-bar">${renderRuleEditor()}<span class="live-muted">排名规则未核实</span></div></details>
     ${data.freshness ? `<div class="live-muted">读取时间 ${esc(formatSnapshotTime(data.freshness.fetched_at))} · 已完成轮次复核 ${esc(formatSnapshotTime(data.freshness.history_checked_at))}${data.freshness.results_changed_at ? ` · 本地检测到赛果变化 ${esc(formatSnapshotTime(data.freshness.results_changed_at))}` : ''} · 上游未提供赛果更新时间</div>` : ''}
     <details class="model-details"><summary>计算假设与误差</summary><div class="live-note">${esc(data.assumptions?.note||'排名细则未核实，结果为假设情景。')}已公布对阵按真实配对模拟；未公布轮次仅在概率计算中按简化瑞士制配对。${selectedWinModel==='indexed-performance'?`历史表现模型未校准，${data.model?.prior_players||0} 位棋手有180天历史样本，未知对手仍按50/50。`:'单盘按等棋力50/50估计。'}蒙特卡洛抽样区间不代表模型准确率，排名规则和未来编排仍有不确定性。<span id="liveSamplingError"></span></div></details>
     ${data.model?.version?`<details class="model-details"><summary>计算版本</summary><div>${esc(data.model.version)}</div><div>数据标识 ${esc(data.model.snapshot_fingerprint)}</div><div>随机种子 ${esc(data.model.seed)}</div></details>`:''}`;

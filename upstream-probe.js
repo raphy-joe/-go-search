@@ -70,9 +70,17 @@ async function probeUpstream({ fetchText, samples = DEFAULT_SAMPLES, now = Date.
       const sheets=[first];
       for(let bout=2;bout<total;bout++)sheets.push(response.matchRound(await read(`${base}Againstplan?groupid=${sample.groupId}&team=0&bout=${bout}&callback=cb`),sample.groupId));
       if(total>1)sheets.push(last);
-      const rows=sheets.flatMap((sheet,index)=>sheet.rows.map(row=>({bout:index+1,p1_id:String(row.p1id||'0'),p2_id:String(row.p2id||'0'),
-        p1_result:row.p1_result,p2_result:row.p2_result,p1_score:row.p1_score,p2_score:row.p2_score})));
-      validateMatchHistory(rows,players.map(p=>({id:p.participantid,win:p.vicsum,lose:p.faisum,draw:p.deusum})),total);
+      const uniqueSheets = new Set();
+      const rows=sheets.flatMap((sheet,index)=>{
+        const key=signature(sheet);
+        if (uniqueSheets.has(key)) return [];
+        if (key) uniqueSheets.add(key);
+        return sheet.rows.map(row=>({bout:index+1,source_match_id:String(row.againstplanid||''),source_round:Number(row.bout||sheet.bout)||0,
+          p1_id:String(row.p1id||'0'),p2_id:String(row.p2id||'0'),p1_result:row.p1_result,p2_result:row.p2_result,p1_score:row.p1_score,p2_score:row.p2_score}));
+      });
+      const through=Math.max(0,...rows.map(row=>row.bout));
+      if(!through)throw new Error('EMPTY_ROUND_HISTORY');
+      validateMatchHistory(rows,players.map(p=>({id:p.participantid,win:p.vicsum,lose:p.faisum,draw:p.deusum})),through);
     }
     return { participants: players.length, legacy_rounds: total, formal_rounds: final.report?.rounds || null, legacy_formal_differences: differences };
   });

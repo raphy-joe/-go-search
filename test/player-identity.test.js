@@ -46,3 +46,14 @@ test('contemporaneous conflicting strength within one province is not silently m
   assert.equal(partitionPlayerRows(rows).length,2);
   assert.equal(selectIdentity(partitionPlayerRows(rows)),null);
 });
+
+test('same province and level with different known organizations requires confirmation',()=>{
+  const a=row(1,'四川省','3段组',{org:'棋院甲'}), b=row(2,'四川省','3段组',{org:'棋院乙'});
+  const unknown=row(3,'四川省','3段组',{org:'个人'});
+  const tracks=partitionPlayerRows([a,b,unknown]);
+  assert.equal(tracks.length,3);
+  assert.equal(selectIdentity(tracks),null);
+  assert.equal(selectIdentity(tracks,[recordKey(a),recordKey(b)].join('~')).rows.length,2);
+  const namesake={...a,participant_id:'2'};
+  assert.throws(()=>selectIdentity(partitionPlayerRows([a,namesake]),[recordKey(a),recordKey(namesake)].join('~')), /不同报名编号/);
+});

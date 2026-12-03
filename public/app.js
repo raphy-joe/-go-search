@@ -226,7 +226,7 @@ function startSearch({ restore = false } = {}) {
           clearPromotionCard();
           showEmpty(name, province, msg.partial || msg.failed > 0);
         } else {
-          applyIdentitySelection(identityProfiles.some(p=>p.id===linkedIdentity) ? linkedIdentity : identityProfiles.length === 1 ? identityProfiles[0].id : '');
+          applyIdentitySelection(linkedIdentity || (identityProfiles.length === 1 ? identityProfiles[0].id : ''));
         }
         window.PageView?.restoreScroll();
         evtSource.close(); evtSource = null;
@@ -258,7 +258,7 @@ function startSearch({ restore = false } = {}) {
 function buildCard(msg) {
   const { event, player } = msg;
   const cardContext = { name: player.name, province: queryContext?.province || currentProvince || '__ALL__',
-    identityA: identityMemberships.get(hitIdentityKey(msg)) || `${event.event_id}:${player.groupid}:${player.participantid}` };
+    identityA: queryContext?.identity || identityMemberships.get(hitIdentityKey(msg)) || `${event.event_id}:${player.groupid}:${player.participantid}` };
   const card = document.createElement('div');
   card.className = 'result-card';
   card.dataset.year = String(event.date || '').slice(0,4);
@@ -273,9 +273,9 @@ function buildCard(msg) {
     <div class="card-main">
       <div class="card-title">${esc(event.title)}</div>
       <div class="card-meta">
-        <span>📅 ${esc(event.date || '—')}</span>
-        <span>📍 ${esc(event.province || '')} ${esc(event.city || '')}</span>
-        ${event.organizer ? `<span>🏢 ${esc(event.organizer)}</span>` : ''}
+        <time datetime="${esc(event.date || '')}">${esc(event.date || '—')}</time>
+        <span>${esc(event.province || '')} ${esc(event.city || '')}</span>
+        ${event.organizer ? `<span>${esc(event.organizer)}</span>` : ''}
       </div>
       <div class="card-scores">
         ${player.group ? `<span class="score-tag group">${esc(player.group)}</span>` : ''}
@@ -365,7 +365,7 @@ function showEmpty(name, province, partial = false) {
   resultsList.innerHTML = `
     <div class="state-msg">
       <div class="icon">🔍</div>
-      <div>${partial ? '已索引赛事中暂未找到' : '未找到'}「${esc(name)}」在${esc(provinceLabel)}近两年的参赛记录</div>
+      <div>${partial ? '已索引赛事中暂未找到' : '未找到'}「${esc(name)}」在${esc(provinceLabel)}所选日期范围内的参赛记录</div>
       <div style="margin-top:6px;font-size:.82rem">${hint}</div>
     </div>`;
 }
@@ -379,6 +379,20 @@ function hitIdentityKey(hit) {
 }
 
 function applyIdentitySelection(identity) {
+  const ids = identity ? [...new Set(identity.split('~').map(anchor=>identityMemberships.get(anchor)||anchor))].sort() : [];
+  let profiles = identityProfiles.filter(p => ids.includes(p.id));
+  const activeIds = new Set(profiles.map(p=>p.id));
+  const seen = new Set();
+  if (profiles.length !== ids.length || ids.length > 6 || allHits.some(hit => {
+    if (!activeIds.has(identityMemberships.get(hitIdentityKey(hit)))) return false;
+    const key = `${hit.event.event_id}:${hit.player.groupid}`;
+    if (seen.has(key)) return true;
+    seen.add(key);
+    return false;
+  })) {
+    identity = ''; profiles = [];
+    document.getElementById('progressText').textContent = '无法使用原轨迹选择，请重新确认';
+  } else identity = ids.join('~');
   queryController?.abort();
   queryController = new AbortController();
   identityRequestVersion++;
@@ -388,9 +402,8 @@ function applyIdentitySelection(identity) {
   clearStrengthCard();
   clearPromotionCard();
   resultsList.innerHTML = '';
-  const selected = identityProfiles.find(p => p.id === identity);
-  const visible = selected ? allHits.filter(h => identityMemberships.get(hitIdentityKey(h)) === identity) : allHits;
-  const profiles = selected ? [selected] : identityProfiles;
+  const visible = identity ? allHits.filter(h => activeIds.has(identityMemberships.get(hitIdentityKey(h)))) : allHits;
+  if (!identity) profiles = identityProfiles;
   for (const profile of profiles) {
     if (identityProfiles.length > 1) {
       const heading = document.createElement('h3');
@@ -405,7 +418,7 @@ function applyIdentitySelection(identity) {
   resultCount.textContent = String(visible.length);
   renderIdentityNotice();
   populateResultFilters();
-  if (!selected) return;
+  if (!identity) return;
   const { seq, name, province, dateFrom, dateTo } = queryContext;
   showStrengthEstimate(visible, seq, name);
   showPromotionHistory(seq, name, province, dateFrom, dateTo);
@@ -459,16 +472,30 @@ function renderIdentityNotice() {
   const choices = identityProfiles.map(profile => `<button type="button" data-identity="${esc(profile.id)}"
     aria-pressed="${queryContext.identity === profile.id}">${esc(profile.label)} · ${esc(profile.orgs[0] || '单位未注明')}
     · ${esc(profile.date_from)} 至 ${esc(profile.date_to)}</button>`).join('');
+  const combined = queryContext.identity.includes('~');
   notice.innerHTML = `
     <div class="identity-notice-copy">
       <strong>${identityProfiles.length} 条待区分的同名参赛轨迹</strong>
-      <span>${queryContext.identity ? '当前统计仅包含选中轨迹' : '记录已分开，棋力和升段历史暂未合并计算'}</span>
+      <span>${combined ? '当前统计包含你确认属于同一棋手的轨迹' : queryContext.identity ? '当前统计仅包含选中轨迹' : '记录已分开，棋力和升段历史暂未合并计算'}</span>
     </div>
-    <div class="identity-notice-actions">${choices}<button type="button" data-identity="">全部轨迹</button></div>`;
+    <div class="identity-notice-actions">${choices}<button type="button" data-identity="">全部轨迹</button></div>
+    <details><summary>确认多条轨迹是同一棋手</summary>
+      ${identityProfiles.map(p=>`<label><input type="checkbox" name="identity-track" value="${esc(p.id)}"
+        ${queryContext.identity.split('~').includes(p.id)?'checked':''}> ${esc(p.label)} · ${esc(p.orgs.join('、') || '单位未注明')} · ${esc(p.date_from)} 至 ${esc(p.date_to)}</label><br>`).join('')}
+      <button type="button" data-confirm-tracks>确认合并查询</button><div data-identity-error role="alert"></div>
+    </details>`;
   const anchor = document.getElementById('strengthCard') || resultsList;
   anchor.before(notice);
   notice.querySelectorAll('[data-identity]').forEach(button => {
     button.addEventListener('click', () => applyIdentitySelection(button.dataset.identity));
+  });
+  notice.querySelector('[data-confirm-tracks]').addEventListener('click',()=>{
+    const checked = [...notice.querySelectorAll('[name="identity-track"]:checked')].map(input=>input.value);
+    if (checked.length < 2 || checked.length > 6) {
+      notice.querySelector('[data-identity-error]').textContent = '请选择 2 至 6 条轨迹';
+      return;
+    }
+    applyIdentitySelection(checked.join('~'));
   });
 }
 

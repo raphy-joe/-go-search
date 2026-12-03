@@ -9,7 +9,10 @@ window.QueryRange = (() => {
   function set(mode) {
     if(!select)return;
     select.value=['recent','all','custom'].includes(mode)?mode:'recent';
-    for(const input of [from,to]) { input.hidden=select.value!=='custom';input.required=select.value==='custom'; }
+    for(const input of [from,to]) {
+      input.setCustomValidity('');
+      input.hidden=select.value!=='custom';input.required=select.value==='custom';
+    }
     const chip=document.querySelector('.page-chip');
     if(chip)chip.textContent=select.options[select.selectedIndex].textContent;
   }
@@ -18,6 +21,7 @@ window.QueryRange = (() => {
     from.value=params.get('dateFrom')||day(past);to.value=params.get('dateTo')||day(today);
     set(params.get('range') || (params.has('dateFrom')?'custom':'recent'));
     select.addEventListener('change',()=>set(select.value));
+    for(const input of [from,to]) input.addEventListener('input',()=>from.setCustomValidity(''));
   }
   function read() {
     const today=new Date(),past=new Date(today);past.setFullYear(past.getFullYear()-2);

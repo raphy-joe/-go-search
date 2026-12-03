@@ -6,8 +6,8 @@ const path = require('node:path');
 const vm = require('node:vm');
 const { assessYunMatches } = require('../result-quality');
 
-const match = bout => ({ group_id: '8', bout, p1_id: '1', p2_id: '2', p1_name: 'A', p2_name: 'B', p1_result: '1', p2_result: '2', p1_score: 2, p2_score: 0 });
-const upstream = bout => ({ p1id: '1', p2id: '2', p1: 'A', p2: 'B', p1_result: '1', p2_result: '2', p1_score: 2, p2_score: 0 });
+const match = bout => ({ group_id: '8', bout, source_round:bout,p1_id: '1', p2_id: '2', p1_name: 'A', p2_name: 'B', p1_result: '1', p2_result: '2', p1_score: 2, p2_score: 0 });
+const upstream = bout => ({ againstplanid:String(100+bout),bout,p1id: '1', p2id: '2', p1: 'A', p2: 'B', p1_result: '1', p2_result: '2', p1_score: 2, p2_score: 0 });
 const oldCache = (rows = [match(1), match(2), match(3)], updated_at = Date.now() - 8 * 86400000) => ({ rows, status: { rounds: 3, updated_at, last_error: '' } });
 
 function load({ cache = { rows: [], status: null }, response, storeResult = true, persisted,roster } = {}) {
@@ -76,6 +76,19 @@ test('a cold partial download fails without persisting data or exclusions', asyn
   await assert.rejects(fixture.run(3), /INCOMPLETE_MATCH_ROUND/);
   assert.equal(fixture.writes.length, 0);
   assert.equal(fixture.qualityChecks.length, 0);
+});
+
+test('relabelled copies of one upstream board are rejected before caching',async()=>{
+  const fixture=load({response:bout=>({error:0,datArr:{rows:[{...upstream(1),bout}]}})});
+  await assert.rejects(fixture.run(3),/repeated upstream board/);
+  assert.equal(fixture.writes.length,0);
+});
+
+test('old identical sheets without provenance are not served as valid fallback',async()=>{
+  const cache=oldCache([1,2,3].map(bout=>({...match(bout),source_round:0})),Date.now());
+  const fixture=load({cache,response:()=>({error:0,datArr:{rows:[upstream(1)]}})});
+  await assert.rejects(fixture.run(3),/SOURCE_ROUND_MISMATCH/);
+  assert.equal(fixture.writes.length,0);
 });
 
 test('a cold nonempty but severely truncated seven-round download never reaches storage or quarantine',async()=>{

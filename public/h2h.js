@@ -50,7 +50,7 @@ async function startHeadToHeadSearch(playerA = h2hPlayerAInput.value.trim(), pla
   if(!range)return;
   const { dateFrom, dateTo } = range;
   const queryKey = JSON.stringify([playerA, playerB, province,dateFrom,dateTo]);
-  if (queryKey !== identityQueryKey) selectedIdentities = { a:'', b:'' };
+  if (identityQueryKey && queryKey !== identityQueryKey) selectedIdentities = { a:'', b:'' };
   identityQueryKey = queryKey;
   const version = ++h2hRequestVersion;
   h2hController?.abort();
@@ -117,11 +117,20 @@ function showHeadToHeadMessage(msg) {
 function renderHeadToHeadResult(data) {
   const { summary, games, players } = data;
   const winRate = summary.games ? Math.round(summary.winRate * 1000) / 10 : 0;
+  const gaps = [
+    data.unindexedEvents ? `${data.unindexedEvents} 场赛事索引不完整或待刷新` : '',
+    data.failedGroups ? `${data.failedGroups} 组对局读取失败` : '',
+    data.pendingGroups ? `${data.pendingGroups} 组赛果未齐` : '',
+    data.staleGroups ? `${data.staleGroups} 组使用旧缓存` : '',
+    data.truncated ? '候选数量超过查询上限' : '',
+  ].filter(Boolean);
+  const scope = data.scope?.dateFrom && data.scope?.dateTo
+    ? `${data.scope.dateFrom === '0001-01-01' ? '全部历史' : `${data.scope.dateFrom} 至 ${data.scope.dateTo.slice(0,10)}`}` : '所选时间范围';
   if (!games.length) {
-    showHeadToHeadMessage(data.failedGroups
-      ? `有 ${data.failedGroups} 组对局读取失败，目前无法确认是否存在交手记录。`
-      : `未找到「${esc(players.a)}」与「${esc(players.b)}」近两年的交手记录；已检查 ${data.checkedGroups || 0} 个同组候选。${data.truncated ? '候选数量超出本次查询上限，结果可能不完整。' : ''}`);
-    if (data.failedGroups) appendRetry(players.a, players.b);
+    showHeadToHeadMessage(data.partial || gaps.length
+      ? `${gaps.length ? gaps.join('；')+'。' : ''}目前无法确认是否存在交手记录，已核验的对局中暂未找到。`
+      : `${esc(scope)}内未查到「${esc(players.a)}」与「${esc(players.b)}」交手；已检查 ${data.checkedGroups || 0} 个同组候选。`);
+    if (data.failedGroups || data.pendingGroups) appendRetry(players.a, players.b);
     return;
   }
 
@@ -145,18 +154,25 @@ function renderHeadToHeadResult(data) {
   h2hResult.style.display = 'block';
   h2hResult.innerHTML = `
     <div class="h2h-summary">
-      <span><b>${esc(players.a)}</b> 对 <b>${esc(players.b)}</b></span>
-      <span class="h2h-score">${summary.win}胜 ${summary.lose}负 ${summary.draw}和</span>
+      <h2>${esc(players.a)} <span>对</span> ${esc(players.b)}</h2>
+      <span class="h2h-score"><b class="m-win">${summary.win}胜</b> <b class="m-lose">${summary.lose}负</b> ${summary.draw}和</span>
       <span>胜率 ${winRate}%</span>
       <span>同组候选 ${data.candidates || 0}，已检查 ${data.checkedGroups || 0}</span>
-      ${data.failedGroups ? `<span>${data.failedGroups} 组加载失败</span>` : ''}
       ${data.partial ? '<span>当前为部分结果</span>' : ''}
     </div>
+    <div class="h2h-balance" aria-hidden="true" style="--wins:${summary.win};--draws:${summary.draw};--losses:${summary.lose}"><span></span><span></span><span></span></div>
+    ${gaps.length ? `<div class="matches-empty" role="status">${gaps.join('；')}</div>` : ''}
     <table class="h2h-table">
       <thead><tr><th>日期</th><th>赛事</th><th>轮次</th><th>结果</th><th>${esc(players.a)}单位</th><th>${esc(players.b)}单位</th></tr></thead>
       <tbody>${rows}</tbody>
     </table>`;
   if (data.failedGroups) appendRetry(players.a, players.b);
+  if (['a','b'].some(side=>(data.identities?.[side]?.length || 0)>1)) {
+    const change = document.createElement('button');
+    change.type='button'; change.className='btn-secondary'; change.textContent='重新选择棋手';
+    change.addEventListener('click',()=>renderIdentityChoices(data));
+    h2hResult.prepend(change);
+  }
 }
 
 function appendRetry(playerA, playerB) {
@@ -174,7 +190,8 @@ function renderIdentityChoices(data) {
   h2hResult.style.display = 'block';
   h2hResult.innerHTML = `<div class="h2h-title">请确认棋手的参赛轨迹</div><div class="form-row">${['a','b'].map(side => {
     const choices = data.identities[side] || [];
-    const options = choices.map(p => `<option value="${esc(p.id)}" ${selectedIdentities[side] === p.id ? 'selected' : ''}>${esc(p.label)} · ${esc(p.orgs.join('、') || '单位未注明')} · ${esc(p.date_from)} 至 ${esc(p.date_to)}</option>`).join('');
+    const combined = selectedIdentities[side]?.includes('~') ? `<option value="${esc(selectedIdentities[side])}" selected>已确认的多条轨迹</option>` : '';
+    const options = combined + choices.map(p => `<option value="${esc(p.id)}" ${selectedIdentities[side] === p.id || choices.length===1&&!combined ? 'selected' : ''}>${esc(p.label)} · ${esc(p.orgs.join('、') || '单位未注明')} · ${esc(p.date_from)} 至 ${esc(p.date_to)}</option>`).join('');
     return `<div class="form-group"><label for="identity-${side}">${esc(data.players[side])}</label><select id="identity-${side}"><option value="">请选择轨迹</option>${options}</select></div>`;
   }).join('')}<button type="button" id="confirmIdentities" class="btn-primary">确定</button></div>`;
   document.getElementById('confirmIdentities').addEventListener('click', () => {
@@ -206,6 +223,5 @@ h2hClearBtn.addEventListener('click', () => clearHeadToHeadResult({ clearPlayers
   if (playerA) h2hPlayerAInput.value = playerA;
   if (playerB) h2hPlayerBInput.value = playerB;
   selectedIdentities = { a:params.get('identity_a') || '', b:params.get('identity_b') || '' };
-  identityQueryKey = JSON.stringify([playerA,playerB,province]);
   if (playerA && playerB) startHeadToHeadSearch(playerA, playerB);
 })();

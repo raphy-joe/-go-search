@@ -50,6 +50,9 @@ function validatePredictionSnapshot(snapshot) {
   const fail = () => { throw Object.assign(new Error('历史轮次或对局数据不完整，暂不能计算概率，请刷新后重试'),
     { code: 'INCOMPLETE_PREDICTION_DATA', status: 422 }); };
   if (!players.length || players.length > 1500) fail();
+  if (snapshot.matchData?.reportConflict) {
+    throw Object.assign(new Error(snapshot.matchData.resultWarning), {code:'INCOMPLETE_PREDICTION_DATA',status:422});
+  }
   if(snapshot.matchData?.scoreConflict || findScoreConflicts(players,rows).length) {
     throw Object.assign(new Error('积分摘要与对局赛果不一致，暂不能计算概率，请重新核验'),{code:'INCOMPLETE_PREDICTION_DATA',status:422});
   }

@@ -5,9 +5,9 @@ const { limitedFetch } = require('./resource-limits');
 const fetch = (url, options) => limitedFetch(rawFetch, url, options);
 const {
   queryPromotionCandidates,
-  queryEventGroups,
   getEventNoticeCache,
   replaceEventNoticeCache,
+  getPublishedGroupResult,
 } = require('./db');
 
 const EVENT_NOTICE_API = 'https://data-center.yunbisai.com/api/lswl-events';
@@ -83,33 +83,24 @@ async function estimatePromotionHistory({ name, province = '', dateFrom = '0000-
   const rows = identityKeys ? candidatesRows.filter(r => identityKeys.has(`${r.event_id}:${r.group_id}:${r.participant_id}`)) : candidatesRows;
   const candidates = rows
     .map(row => ({ row, level: parseCandidateLevel(row.group_name) }))
-    .filter(item => item.level);
-  const chronological = [...candidates].sort((a, b) => {
-    return (a.row.min_time || '').localeCompare(b.row.min_time || '')
-      || String(a.row.event_id).localeCompare(String(b.row.event_id));
-  });
+    .filter(item => item.level && !/公益|慈善|网赛|网络赛|线上/.test(item.row.title || ''));
   const results = [];
   const notices = new Map();
   const groupRows = new Map();
-  const eventGroups = new Map();
 
   const analyzed = await mapLimit(candidates, 4, async item => {
     const { row, level } = item;
-    const stats = await enrichRankAndGroupSize(row, groupRows);
     const notice = await getNoticeForEvent(row.event_id, notices);
-    const groups = await getGroupsForEvent(row.event_id, eventGroups);
     const context = {
       province: row.provincename,
       date: row.min_time,
-      eventGroups: groups,
     };
     const rule = extractPromotionRule(notice.text, row.group_name, level, context)
       || confirmedEventRule(row)
       || genericAssociationRule(row, level);
-    let decision = decidePromotion({ row, stats, rule, level });
-    if (!decision?.promoted) {
-      decision = await inferPromotionFromLaterGroups({ item, stats, rule, chronological, eventGroups });
-    }
+    if (!rule || rule.prohibited || rule.uncertain) return null;
+    const { stats, result } = await promotionResult(row, rule, notice.text, groupRows);
+    const decision = decidePromotion({ row: result, stats, rule, level });
     if (!decision.promoted) return null;
 
     return {
@@ -123,11 +114,11 @@ async function estimatePromotionHistory({ name, province = '', dateFrom = '0000-
       rank: stats.rank,
       groupSize: stats.groupSize,
       record: {
-        win: parseInt(row.win, 10) || 0,
-        lose: parseInt(row.lose, 10) || 0,
-        draw: parseInt(row.draw, 10) || 0,
+        win: parseInt(result.win, 10) || 0,
+        lose: parseInt(result.lose, 10) || 0,
+        draw: parseInt(result.draw, 10) || 0,
       },
-      score: row.score,
+      score: result.score,
       promotedTo: decision.promotedTo,
       confidence: decision.confidence,
       basis: decision.basis,
@@ -300,12 +291,6 @@ function parseGroupLevelMentions(groupName) {
     .filter(item => item.current > 0);
 }
 
-async function getGroupsForEvent(eventId, cache) {
-  const key = String(eventId);
-  if (!cache.has(key)) cache.set(key, queryEventGroups(key).catch(() => []));
-  return cache.get(key);
-}
-
 async function enrichRankAndGroupSize(row, groupRows) {
   let rank = parseInt(row.rank, 10) || 0;
   let groupSize = parseInt(row.group_size, 10) || parseInt(row.indexed_group_size, 10) || 0;
@@ -323,6 +308,32 @@ async function enrichRankAndGroupSize(row, groupRows) {
   });
   if (!rank && match) rank = parseInt(match.compositor, 10) || 0;
   return { rank, groupSize };
+}
+
+function declaredRounds(text) {
+  const counts = [...new Set([...String(text || '').matchAll(/(?:共进行|共赛|共|进行|比赛采用)\s*(\d{1,2})\s*轮/g)]
+    .map(match => Number(match[1])).filter(n => n > 0 && n <= 30))];
+  return counts.length === 1 ? counts[0] : 0;
+}
+
+async function promotionResult(row, rule, notice, groupRows) {
+  const report = await getPublishedGroupResult(row.group_id);
+  const player = report?.players.find(p => p.id === String(row.participant_id));
+  if (player && (report.verified_final || report.ended_at)) {
+    return { result:{...row,...player}, stats:{rank:player.cloud_rank,groupSize:report.players.length,completed:true,totalRounds:report.rounds} };
+  }
+  const end = /^\d{4}-\d{2}-\d{2}/.test(row.max_time || '')
+    ? Date.parse(row.max_time.slice(0,10)+'T23:59:59+08:00') : NaN;
+  if (!(end < Date.now())) return { result:row, stats:{completed:false} };
+  const localClauses = String(notice || '').split(/[。；;\r\n]/);
+  const level = parseCandidateLevel(row.group_name);
+  const applicable = localClauses.filter(line => fragmentMentionsGroup(line, row.group_name, level));
+  const common = localClauses.filter(line => !/\d+\s*[段级]组|(?:组|组别)共/.test(line));
+  const totalRounds = declaredRounds(rule.text) || declaredRounds(applicable.join('；')) || declaredRounds(common.join('；'));
+  const games = Number(row.win || 0) + Number(row.lose || 0) + Number(row.draw || 0);
+  const completed = Boolean(totalRounds && games === totalRounds);
+  const stats = completed ? await enrichRankAndGroupSize(row, groupRows) : {};
+  return { result:row, stats:{...stats,completed,totalRounds} };
 }
 
 async function getNoticeForEvent(eventId, cache) {
@@ -417,7 +428,7 @@ function decodeHtml(s) {
 function extractPromotionRule(text, groupName, level, context = {}) {
   if (!text) return null;
   const g = String(groupName || '').replace(/\s+/g, '');
-  const normalized = text.replace(/\s+/g, '');
+  const normalized = text.replace(/[^\S\r\n]+/g, '');
   const fragments = normalized
     .split(/[。；;\n]/)
     .map(x => x.trim())
@@ -428,13 +439,18 @@ function extractPromotionRule(text, groupName, level, context = {}) {
   const matches = searchFragments
     .filter(f => fragmentMentionsGroup(f, g, level))
     .map(f => narrowFragmentToGroup(f, g, level));
+  const prohibited = /(?:不设|无|不提供)(?:任何|围棋|段级位|段位|级位|升段|升级|晋升){0,3}(?:名额|资格)|(?:不予|不得|不能|不)(?:办理|申请|获得)?(?:晋升|升级|升段|升(?:为|至)?\d+[段级])|仅(?:作|为)交流/;
+  if (matches.some(fragment => prohibited.test(fragment))
+    || searchFragments.some(fragment => !/\d+\s*[段级]组/.test(fragment) && prohibited.test(fragment))) {
+    return { prohibited:true, source:'notice' };
+  }
   if (!matches.length) return null;
 
   for (const fragment of matches) {
     const parsed = parseRuleFragment(fragment, level, context);
-    if (parsed.targetLabel || parsed.fullWinTargetLabel || /晋升|升|申请/.test(fragment)) return parsed;
+    if ((parsed.targetLabel && (parsed.percent || parsed.topN || parsed.wins)) || parsed.fullWinTargetLabel || parsed.topNTargetLabel) return parsed;
   }
-  return parseRuleFragment(matches[0], level, context);
+  return promotionFragments.length ? { uncertain:true, source:'notice' } : null;
 }
 
 function confirmedEventRule(row) {
@@ -493,7 +509,9 @@ function isProvincialAssociationRankEvent(row) {
   ].join(' ');
   if (!/围棋/.test(text) || !/段级位赛|段位赛/.test(text)) return false;
   if (/公开赛|网赛|公益|争霸赛|邀请赛|联赛/.test(text)) return false;
-  return /省|围棋协会|棋院|段位赛|段级位赛|级位赛/.test(text);
+  const province = String(row.provincename || '');
+  return Boolean(province && String(row.title || '').includes(province))
+    || String(row.cname || '').includes(`${province}围棋协会`);
 }
 
 function parseRuleFragment(matched, level, context) {
@@ -657,76 +675,6 @@ function provincialLevelLadder(context = {}) {
   return [...entry.level_ladder];
 }
 
-async function inferPromotionFromLaterGroups({ item, stats, rule, chronological, eventGroups }) {
-  const currentDate = item.row.min_time || '';
-  if (!canInferPromotionFromLaterGroups(item.row, rule)) return { promoted: false };
-
-  const currentLadder = provincialLevelLadder({province:item.row.provincename,date:item.row.min_time});
-
-  for (const later of chronological) {
-    if ((later.row.min_time || '') <= currentDate) continue;
-    if (!canUseLaterGroupAsPromotionEvidence(later.row)) continue;
-    const step = promotionStep(item.level, later.level, currentLadder);
-    if (step === null) continue;
-    if (step < 1) return { promoted: false };
-    if (step > 2) return { promoted: false };
-    if (!hasSubsequentPromotionRecord(item.row, stats, step)) return { promoted: false };
-    return {
-      promoted: true,
-      promotedTo: levelLabel(later.level),
-      confidence: '中',
-      basis: '',
-      ruleText: '',
-      source: 'subsequent-group',
-    };
-  }
-
-  return { promoted: false };
-}
-
-function canUseLaterGroupAsPromotionEvidence(row) {
-  const text = [
-    row.title || '',
-    row.cname || '',
-    row.city_name || '',
-  ].join(' ');
-  return !/公益|慈善|网赛|网络赛|线上|邀请赛|交流赛|联谊/.test(text);
-}
-
-function hasSubsequentPromotionRecord(row, stats, step) {
-  if (hasPromotionLikeRecord(row, stats)) return true;
-  const win = parseInt(row.win, 10) || 0;
-  const lose = parseInt(row.lose, 10) || 0;
-  const draw = parseInt(row.draw, 10) || 0;
-  const rounds = win + lose + draw;
-  if (step !== 1 || rounds < 5) return false;
-  const rate = (win + 0.5 * draw) / rounds;
-  return win > lose && rate >= 2 / 3;
-}
-
-function canInferPromotionFromLaterGroups(row, rule = null) {
-  const text = [
-    row.title || '',
-    row.cname || '',
-    row.city_name || '',
-  ].join(' ');
-  if (/公益|慈善|网赛|网络赛|线上|邀请赛|交流赛|联谊/.test(text)) return false;
-  return /段级位赛|段位赛|级位赛|定级|定段/.test(text)
-    || isAssociationBackedPublicRankEvent(row)
-    || hasExplicitPromotionRule(rule);
-}
-
-function hasExplicitPromotionRule(rule) {
-  return Boolean(rule && (
-    rule.percent
-    || rule.topN
-    || rule.wins
-    || rule.targetLabel
-    || rule.fullWinTargetLabel
-    || rule.topNTargetLabel
-  ));
-}
-
 function isAssociationBackedPublicRankEvent(row) {
   if (!PROVINCIAL_ASSOCIATION_RULES[String(row.provincename || '')]) return false;
   const title = String(row.title || '');
@@ -746,52 +694,16 @@ function canUseAssociationRuleForBackedPublicEvent(row, level) {
   return level?.kind === 'dan' && level.current >= 3;
 }
 
-function hasPromotionLikeRecord(row, stats = {}) {
-  const win = parseInt(row.win, 10) || 0;
-  const lose = parseInt(row.lose, 10) || 0;
-  const draw = parseInt(row.draw, 10) || 0;
-  const rounds = win + lose + draw;
-  if (rounds < 5) return false;
-  const rate = (win + 0.5 * draw) / rounds;
-  const rank = parseInt(stats.rank, 10) || 0;
-  const groupSize = parseInt(stats.groupSize, 10) || 0;
-  const rankLooksPromotable = rank && groupSize && rank <= Math.ceil(groupSize * 0.35);
-  return rate >= 0.75 || rankLooksPromotable;
-}
-
-function promotionStep(from, to, ladder) {
-  if (!from || !to) return null;
-  if (from.kind === 'dan' && to.kind === 'dan') return to.current - from.current;
-  if (from.kind === 'level' && to.kind === 'level') {
-    if (!ladder || !ladder.length) return null;
-    const fromIdx = ladder.indexOf(from.current);
-    const toIdx = ladder.indexOf(to.current);
-    if (fromIdx < 0 || toIdx < 0) return null;
-    return toIdx - fromIdx;
-  }
-  if (from.kind === 'level' && to.kind === 'dan') {
-    if (!ladder || !ladder.length) return null;
-    const fromIdx = ladder.indexOf(from.current);
-    if (fromIdx < 0) return null;
-    return (ladder.length - fromIdx) + (to.current - 1);
-  }
-  return null;
-}
-
-function levelLabel(level) {
-  return level.kind === 'dan' ? `${level.current}段` : `${level.current}级`;
-}
-
 function decidePromotion({ row, stats, rule, level }) {
+  if (!rule || rule.prohibited || rule.uncertain || !stats.completed) return { promoted:false };
   const win = parseInt(row.win, 10) || 0;
   const lose = parseInt(row.lose, 10) || 0;
   const draw = parseInt(row.draw, 10) || 0;
   const rounds = win + lose + draw;
   const rank = stats.rank || 0;
   const groupSize = stats.groupSize || 0;
-  const targetFromFullWin = rule?.fullWinTargetLabel && rounds > 0 && win === rounds ? rule.fullWinTargetLabel : null;
-
-  if (!rule) return null;
+  const targetFromFullWin = rule.fullWinTargetLabel && stats.totalRounds > 0 && win === stats.totalRounds && rounds === stats.totalRounds
+    ? rule.fullWinTargetLabel : null;
 
   let promoted = false;
   let basis = '';

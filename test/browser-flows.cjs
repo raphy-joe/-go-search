@@ -289,11 +289,58 @@ test('head-to-head identity confirmation retains query scope and fits mobile scr
   await page.locator('#identity-a').selectOption('2:2:11');
   await page.locator('#h2hProvince').selectOption('四川省');
   await page.locator('#confirmIdentities').click();
-  await page.getByText('未找到「甲」与「乙」近两年的交手记录',{exact:false}).waitFor();
+  await page.getByText('未查到「甲」与「乙」交手',{exact:false}).waitFor();
   const request=calls.filter(u=>u.pathname==='/api/head-to-head').at(-1);
   assert.equal(request.searchParams.get('province'),'__ALL__');
   assert.equal(request.searchParams.get('identity_a'),'2:2:11');
   assert.equal(request.searchParams.get('identity_b'),'3:3:11');
+});
+
+test('changing reversed dates clears native form errors on both search pages',async t=>{
+  const {page,calls}=await fixture(t,(route,url)=>{
+    if(url.pathname==='/api/search') return route.fulfill({contentType:'text/event-stream',body:sse([{type:'done',searched:1,queued:1}])});
+    if(url.pathname==='/api/head-to-head') return json(route,{players:{a:'甲',b:'乙'},scope:{dateFrom:'2026-01-01',dateTo:'2026-10-01'},
+      summary:{games:0},games:[],partial:true,unindexedEvents:2});
+    throw new Error(`Unexpected API: ${url}`);
+  });
+  for (const isSearch of [true,false]) {
+    await page.goto(`${origin}/${isSearch?'index':'head-to-head'}.html`);
+    if(isSearch) {await page.locator('#name').fill('甲');await page.locator('#province').selectOption('__ALL__');}
+    else {await page.locator('#h2hPlayerA').fill('甲');await page.locator('#h2hPlayerB').fill('乙');}
+    const submit=page.locator(isSearch?'#searchBtn':'#h2hBtn'),route=isSearch?'/api/search':'/api/head-to-head';
+    await page.locator('#queryRange').selectOption('custom');
+    await page.locator('[data-date-from]').fill('2026-01-01');
+    await page.locator('[data-date-to]').fill('2025-01-01');
+    await submit.click();
+    assert.equal(calls.some(call=>call.pathname===route),false);
+    await page.locator('[data-date-to]').fill('2026-10-01');
+    const pending=page.waitForRequest(url=>new URL(url.url()).pathname===route);
+    await submit.click(); await pending;
+  }
+  await page.getByText('2 场赛事索引不完整或待刷新',{exact:false}).waitFor();
+  assert.match(await page.locator('#h2hResult').innerText(),/目前无法确认/);
+});
+
+test('an unsupported pairing selection can be corrected without leaving the player view',async t=>{
+  const {page,calls}=await fixture(t,(route,url)=>{
+    if(url.pathname==='/api/live-event') return json(route,{groups:[{group_id:'1',group_name:'公开组',pnumber:20,live:true}]});
+    if(url.pathname==='/api/live-group') return json(route,{players:[{id:'11',name:'甲',score:8}],total_rounds:7,completed_rounds:5,known_pairing_rounds:6});
+    if(url.pathname==='/api/live-prediction') {
+      if(url.searchParams.get('pairing_system')==='published-only')return json(route,{code:'INCOMPLETE_PREDICTION_DATA',error:'尚未公布完整对阵'},422);
+      return json(route,{player:{id:'11',name:'甲'},current:{score:8,rank:2},total_rounds:7,completed_rounds:5,known_pairing_rounds:6,
+        simulations:3000,probabilities:[{rank:2,probability:.5,count:1500}],next_opponent:{id:'12',name:'乙',bout:6}});
+    }
+    throw new Error(`Unexpected API: ${url}`);
+  });
+  await page.goto(`${origin}/live-prediction.html?event_id=1&group_id=1&participant_id=11`);
+  await page.locator('.live-probability-row').waitFor();
+  assert.ok((await page.locator('.live-probability-fill').boundingBox()).width > 0);
+  await page.locator('.prediction-settings summary').click();
+  await page.locator('#livePairingSystem').selectOption('published-only');
+  await page.getByText('预测失败：尚未公布完整对阵').waitFor();
+  await page.getByRole('button',{name:'恢复默认预测设置'}).click();
+  await page.locator('.live-probability-row').waitFor();
+  assert.equal(calls.filter(call=>call.pathname==='/api/live-prediction').at(-1).searchParams.get('pairing_system'),'swiss');
 });
 
 test('live prediction waits for confirmation and suppresses stale probabilities on missing history', async t => {
